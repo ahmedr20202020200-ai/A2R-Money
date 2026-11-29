@@ -13,6 +13,9 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:archive/archive.dart';
+// v7: تسجيل المصروف بالصوت
+import 'package:speech_to_text/speech_to_text.dart' as stt;
+import 'package:speech_to_text/speech_recognition_error.dart';
 
 const String kAppName = 'A2R Money';
 const String kAppVersion =
@@ -3900,6 +3903,871 @@ class TxnTile extends StatelessWidget {
 
 // ==================== تسجيل / تعديل عملية ====================
 
+// ==================== v7: تسجيل المصروف بالصوت — تحليل الكلام ====================
+// الكلام بيتحول لكتابة بخدمة الكلام اللي على الموبايل (Google)، وهنا بنفهم منه
+// المبلغ والمكان والنوع والبند والشخص والأصناف. مفيش أي حفظ لوحده:
+// الخانات بتتملى بس، وانت تراجع وتدوس «سجّل» بنفسك. الصوت نفسه مش بيتحفظ.
+// VOICE-PARSER-BEGIN
+
+class VoiceItem {
+  final String name;
+  final int? amount; // بالقروش (null = من غير مبلغ)
+  const VoiceItem(this.name, [this.amount]);
+  @override
+  String toString() => amount == null ? name : '$name=$amount';
+}
+
+class VoicePlace {
+  final String id, name, kind;
+  const VoicePlace(this.id, this.name, this.kind);
+}
+
+class VoicePerson {
+  final String id, name;
+  const VoicePerson(this.id, this.name);
+}
+
+class VoiceExpense {
+  String text = '';
+  int? amount; // بالقروش
+  String? placeId;
+  String? group;
+  String? category;
+  String? personId;
+  int? dayOffset; // 0 النهارده، -1 امبارح، -2 أول امبارح
+  final List<VoiceItem> items = [];
+}
+
+const Map<String, int> _vUnits = {
+  'واحد': 1, 'واحده': 1, 'اتنين': 2, 'اثنين': 2, 'اتنان': 2, 'اثنان': 2,
+  'تلاته': 3, 'ثلاثه': 3, 'تلات': 3, 'ثلاث': 3, 'اربعه': 4, 'اربع': 4,
+  'خمسه': 5, 'خمس': 5, 'سته': 6, 'سبعه': 7, 'سبع': 7, 'تمانيه': 8, 'ثمانيه': 8, 'تمانه': 8,
+  'تسعه': 9, 'تسع': 9, 'عشره': 10, 'عشر': 10,
+  'حداشر': 11, 'احداشر': 11, 'اتناشر': 12, 'اطناشر': 12, 'تلتاشر': 13, 'تلطاشر': 13,
+  'اربعتاشر': 14, 'اربعطاشر': 14, 'خمستاشر': 15, 'خمسطاشر': 15, 'ستاشر': 16, 'سطاشر': 16,
+  'سبعتاشر': 17, 'سبعطاشر': 17, 'تمنتاشر': 18, 'تمنطاشر': 18, 'تسعتاشر': 19, 'تسعطاشر': 19,
+  'عشرين': 20, 'تمنين': 80, 'عشرون': 20, 'تلاتين': 30, 'ثلاثين': 30, 'اربعين': 40, 'خمسين': 50,
+  'ستين': 60, 'سبعين': 70, 'تمانين': 80, 'ثمانين': 80, 'تسعين': 90,
+};
+const Map<String, int> _vHundreds = {
+  'ميه': 100, 'مايه': 100, 'مائه': 100, 'ميتين': 200, 'مئتين': 200, 'مايتين': 200,
+  'تلتميه': 300, 'تلاتميه': 300, 'ثلاثمائه': 300, 'ثلاثميه': 300,
+  'ربعميه': 400, 'اربعميه': 400, 'اربعمائه': 400, 'خمسميه': 500, 'خمسمائه': 500,
+  'ستميه': 600, 'ستمائه': 600, 'سبعميه': 700, 'سبعمائه': 700,
+  'تمنميه': 800, 'تمانميه': 800, 'ثمانمائه': 800, 'تسعميه': 900, 'تسعمائه': 900,
+};
+const Map<String, int> _vThousands = {
+  'الفين': 2000, 'الفان': 2000, 'تلاتلاف': 3000, 'تلتلاف': 3000, 'تلات تلاف': 3000,
+  'اربعتلاف': 4000, 'اربعةالاف': 4000, 'خمستلاف': 5000, 'ستلاف': 6000, 'سبعتلاف': 7000,
+  'تمنتلاف': 8000, 'تسعتلاف': 9000, 'عشرتلاف': 10000,
+};
+const Set<String> _vThousandWord = {'الف', 'الاف', 'تلاف', 'آلاف'};
+const Set<String> _vCurrency = {'جنيه', 'جنيهات', 'جنيها', 'الجنيه', 'ج', 'جم', 'جنية', 'pound', 'pounds', 'egp', 'le'};
+const Set<String> _vQtyUnits = {
+  'كيلو', 'كيلوه', 'كيلوين', 'كيلوات', 'جرام', 'جرامات', 'لتر', 'لترات', 'علبه', 'علب', 'كرتونه', 'كراتين',
+  'باكو', 'باكوات', 'رغيف', 'ارغفه', 'زجاجه', 'ازازه', 'ازايز', 'حته', 'حتت', 'كيس', 'اكياس', 'طبق', 'اطباق',
+  'دسته', 'نص', 'ربع', 'قطعه', 'كوبايه', 'شريط', 'شرايط', 'عبوه', 'متر', 'وجبه', 'وجبات', 'فرخه', 'فراخ',
+};
+const Set<String> _vTotalWords = {'الكل', 'كله', 'كلهم', 'المجموع', 'مجموع', 'اجمالي', 'الاجمالي', 'حوالي', 'بحوالي', 'المبلغ', 'الحساب', 'حسابهم'};
+const Set<String> _vPayVerbs = {'دفعت', 'دفعنا', 'صرفت', 'صرفنا', 'سحبت', 'حاسبت', 'ادفع', 'اتدفع'};
+const Set<String> _vSkip = {
+  'اشتريت', 'اشتريتلي', 'اشترينا', 'اشتري', 'شريت', 'شرينا', 'جبت', 'جبنا', 'جيبت', 'دفعت', 'دفعنا', 'صرفت', 'صرفنا',
+  'سجل', 'سجلي', 'اديت', 'اديته', 'اديتها', 'ادفعت', 'اكتب', 'مصروف', 'مصاريف', 'صرف', 'يعني', 'كمان', 'برضه', 'بس', 'ده', 'دي', 'دول', 'حق', 'تمن', 'سعر',
+  'يا', 'اه', 'ايوه', 'طيب', 'كده', 'حاجه', 'حاجات', 'شويه', 'العيال', 'الولاد', 'العيله', 'الاولاد', 'انا', 'ليا', 'لنفسي',
+};
+const Set<String> _vClose = {
+  'من', 'في', 'على', 'علي', 'ع', 'عشان', 'علشان', 'ل', 'لل', 'عند', 'مع', 'و', 'بتوع', 'بتاع', 'بتاعه', 'بتاعت', 'ب', 'او', 'ولا',
+};
+const Set<String> _vKeepWaw = {'ورق', 'ورد', 'وقود', 'وجبه', 'وسط', 'ولاعه', 'وش', 'وسخ', 'ورنيش', 'وايت', 'وافل'};
+
+String _vKey(String t) {
+  var s = normalizeAr(t);
+  if (s.startsWith('ال') && s.length > 3) s = s.substring(2);
+  return s;
+}
+
+/// أشكال الكلمة من غير حروف الجر اللي بتلزق فيها (للبيت، بالكاش، لمحمد، والجبنه...)
+List<String> _vVariants(String t) {
+  final n = normalizeAr(t);
+  final out = <String>{_vKey(n)};
+  if (n.startsWith('لل') && n.length > 3) out.add(_vKey(n.substring(2)));
+  if (n.startsWith('بال') && n.length > 4) out.add(_vKey(n.substring(3)));
+  if (n.startsWith('وال') && n.length > 4) out.add(_vKey(n.substring(3)));
+  if (n.startsWith('عال') && n.length > 4) out.add(_vKey(n.substring(3)));
+  for (final p in ['ب', 'ل', 'و', 'ف']) {
+    if (n.startsWith(p) && n.length > 2) out.add(_vKey(n.substring(1)));
+  }
+  return out.toList();
+}
+
+/// النص بعد التنضيف: أرقام عربي ← إنجليزي، «بـ85» ← «ب 85»، من غير علامات.
+List<String> voiceTokens(String raw) {
+  const ar = '٠١٢٣٤٥٦٧٨٩';
+  const fa = '۰۱۲۳۴۵۶۷۸۹';
+  final b = StringBuffer();
+  for (final ch in raw.split('')) {
+    final i = ar.indexOf(ch), j = fa.indexOf(ch);
+    if (i >= 0) {
+      b.write(i);
+    } else if (j >= 0) {
+      b.write(j);
+    } else if (ch == '٫') {
+      b.write('.');
+    } else {
+      b.write(ch);
+    }
+  }
+  var s = b.toString().replaceAll(RegExp('[\u200e\u200f\u200b\u0640\u00a0]'), ' ');
+  s = s.replaceAllMapped(RegExp(r'(\d),(\d{3})'), (m) => '${m[1]}${m[2]}');
+  s = s.replaceAllMapped(RegExp(r'(\d)\.(?!\d)'), (m) => '${m[1]} ');
+  s = s.replaceAll(RegExp(r'[،,؛;:!?؟«»"()\[\]\-–_/\\]'), ' ');
+  s = s.replaceAll(RegExp(r'(?<!\d)\.|\.(?!\d)'), ' ');
+  s = s.replaceAllMapped(RegExp(r'([^\d\s.])(\d)'), (m) => '${m[1]} ${m[2]}');
+  s = s.replaceAllMapped(RegExp(r'(\d)([^\d\s.])'), (m) => '${m[1]} ${m[2]}');
+  return s.trim().split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+}
+
+bool _vIsDigits(String t) => RegExp(r'^\d+(\.\d+)?$').hasMatch(t);
+
+bool _vIsNumWord(String n) =>
+    _vUnits.containsKey(n) || _vHundreds.containsKey(n) || _vThousands.containsKey(n) || _vThousandWord.contains(n);
+
+class _VNum {
+  final double value;
+  final int start, end; // end = أول كلمة بعد الرقم
+  final bool words; // اتقال بالكلام مش أرقام
+  final bool bPrefix; // «بعشرين» لازقة فيها الباء
+  _VNum(this.value, this.start, this.end, this.words, this.bPrefix);
+}
+
+/// رقم بيبدأ عند i (أرقام أو كلام: «مية وخمسين»، «ألف ونص»، «2 ألف»)
+_VNum? _vNumberAt(List<String> n, int i) {
+  double total = 0, cur = 0;
+  int lastMag = 1;
+  var j = i;
+  var any = false, words = false, bPre = false;
+  while (j < n.length) {
+    var t = n[j];
+    var w = t;
+    if (j == i && !_vIsDigits(t) && t.startsWith('ب') && _vIsNumWord(t.substring(1))) {
+      w = t.substring(1);
+      bPre = true;
+    }
+    if (any) {
+      // «و» بين الأرقام: «مية و خمسين» / «وخمسين» / «ونص»
+      if (w == 'و' && j + 1 < n.length && (_vIsNumWord(n[j + 1]) || _vIsDigits(n[j + 1]) || n[j + 1] == 'نص' || n[j + 1] == 'ربع')) {
+        j++;
+        continue;
+      }
+      if (w.startsWith('و') && w.length > 1) {
+        final r = w.substring(1);
+        if (_vIsNumWord(r) || r == 'نص' || r == 'ربع') w = r;
+      }
+      if (w == 'نص' || w == 'ربع') {
+        final f = w == 'نص' ? 0.5 : 0.25;
+        if (lastMag >= 1000) {
+          total += 1000 * f;
+        } else if (lastMag >= 100) {
+          cur += 100 * f;
+        } else {
+          cur += f;
+        }
+        j++;
+        break;
+      }
+    }
+    if (_vIsDigits(w)) {
+      if (any && !words) break; // رقمين ورا بعض = حاجتين مختلفين
+      cur += double.parse(w);
+      any = true;
+      lastMag = 1;
+      j++;
+      continue;
+    }
+    final u = _vUnits[w];
+    if (u != null) {
+      cur += u;
+      any = true;
+      words = true;
+      lastMag = 1;
+      j++;
+      continue;
+    }
+    final h = _vHundreds[w];
+    if (h != null) {
+      if (h == 100 && cur > 0 && cur < 10) {
+        cur = cur * 100; // «تلات مية»
+      } else {
+        cur += h;
+      }
+      any = true;
+      words = true;
+      lastMag = 100;
+      j++;
+      continue;
+    }
+    final th = _vThousands[w];
+    if (th != null) {
+      total += th;
+      any = true;
+      words = true;
+      lastMag = 1000;
+      j++;
+      continue;
+    }
+    if (_vThousandWord.contains(w)) {
+      total += (cur == 0 ? 1 : cur) * 1000;
+      cur = 0;
+      any = true;
+      words = true;
+      lastMag = 1000;
+      j++;
+      continue;
+    }
+    break;
+  }
+  if (!any) return null;
+  return _VNum(total + cur, i, j, words, bPre);
+}
+
+/// يدوّر على اسم (كلمة أو أكتر) جوه الكلام — من غير ما يفرق في الهمزات/التاء المربوطة/«ال»/«لل»/«بال».
+int _vMatchAt(List<String> toks, List<bool> used, int i, String name) {
+  final parts = cleanLabel(name).split(' ').where((x) => x.isNotEmpty).map(_vKey).toList();
+  if (parts.isEmpty || i + parts.length > toks.length) return 0;
+  for (var k = 0; k < parts.length; k++) {
+    if (used[i + k]) return 0;
+    final vs = k == 0 ? _vVariants(toks[i + k]) : [_vKey(toks[i + k]), ..._vVariants(toks[i + k])];
+    if (!vs.contains(parts[k])) return 0;
+  }
+  return parts.length;
+}
+
+/// أول مكان لأي اسم من الأسماء (الأطول الأول). بيرجّع (الاسم، البداية، الطول)
+(String, int, int)? _vFind(List<String> toks, List<bool> used, Iterable<String> names) {
+  final sorted = names.where((x) => cleanLabel(x).isNotEmpty).toList()
+    ..sort((a, b) => cleanLabel(b).split(' ').length.compareTo(cleanLabel(a).split(' ').length) != 0
+        ? cleanLabel(b).split(' ').length.compareTo(cleanLabel(a).split(' ').length)
+        : cleanLabel(b).length.compareTo(cleanLabel(a).length));
+  for (final nm in sorted) {
+    for (var i = 0; i < toks.length; i++) {
+      final l = _vMatchAt(toks, used, i, nm);
+      if (l > 0) return (nm, i, l);
+    }
+  }
+  return null;
+}
+
+void _vMark(List<bool> used, int s, int l) {
+  for (var k = s; k < s + l && k < used.length; k++) {
+    used[k] = true;
+  }
+}
+
+/// كلمات بتدل على نوع المكان لو اسمه ما اتقالش («من المحفظة»، «بالفيزا»، «كاش»)
+const List<(String, String, bool)> _vKindWords = [
+  // (الكلمة، النوع، لازم قبلها «من/ب»)
+  ('فودافون كاش', kPlaceWallet, false), ('اتصالات كاش', kPlaceWallet, false), ('اورنج كاش', kPlaceWallet, false),
+  ('وي باي', kPlaceWallet, false), ('انستا باي', kPlaceWallet, false), ('انستاباي', kPlaceWallet, false),
+  ('محفظه', kPlaceWallet, false), ('محفظتي', kPlaceWallet, false), ('instapay', kPlaceWallet, false),
+  ('بنك', kPlaceBank, false), ('فيزا', kPlaceBank, false), ('ماستر كارد', kPlaceBank, false), ('الكريديت', kPlaceBank, false),
+  ('كارت', kPlaceBank, true), ('حساب', kPlaceBank, true), ('ATM', kPlaceBank, false),
+  ('كاش', kPlaceCash, false), ('نقدي', kPlaceCash, false), ('نقدا', kPlaceCash, false), ('كاشي', kPlaceCash, false),
+];
+
+/// تخمين البند من كلمات معروفة (بيتختار بس لو البند موجود عندك فعلًا)
+const List<(List<String>, List<(String, String)>)> _vCatHints = [
+  (['تاكسي', 'اوبر', 'كريم', 'ميكروباص', 'مشروع', 'اتوبيس', 'مترو', 'توكتوك', 'بنزين', 'سولار', 'ركنه', 'مواصلات'],
+      [(kGroupPersonal, 'مواصلات'), (kGroupWork, 'مواصلات شغل')]),
+  (['دوا', 'دواء', 'ادويه', 'صيدليه', 'دكتور', 'كشف', 'تحاليل', 'تحليل', 'علاج', 'اشعه'], [(kGroupPersonal, 'علاج ودوا')]),
+  (['شحن', 'رصيد', 'باقه', 'كروت', 'فكه'], [(kGroupPersonal, 'موبايل وكروت')]),
+  (['خضار', 'فاكهه', 'طماطم', 'بطاطس', 'خيار', 'بصل', 'موز', 'برتقال', 'تفاح', 'ليمون', 'جزر', 'كوسه', 'بتنجان', 'فلفل', 'عنب', 'مانجه'],
+      [(kGroupHome, 'خضار وفاكهة')]),
+  (['لحمه', 'فراخ', 'فرخه', 'سمك', 'كفته', 'كبده', 'بانيه', 'جمبري'], [(kGroupHome, 'لحمة وفراخ')]),
+  (['عيش', 'جبنه', 'لبن', 'رز', 'سكر', 'زيت', 'شاي', 'مكرونه', 'بيض', 'منظفات', 'صابون', 'سمنه', 'دقيق', 'فول', 'عدس', 'زبادي', 'مسحوق'],
+      [(kGroupHome, 'طلبات البيت'), (kGroupPersonal, 'أكل وشرب')]),
+  (['اكل', 'غدا', 'عشا', 'فطار', 'سندوتش', 'سندوتشات', 'قهوه', 'ساقعه', 'بيتزا', 'كشري', 'شاورما', 'مشروب'],
+      [(kGroupPersonal, 'أكل وشرب'), (kGroupWork, 'أكل في الشغل')]),
+  (['درس', 'دروس', 'مدرسه', 'كتب', 'كراسات', 'سنتر'], [(kGroupHome, 'مدارس ودروس')]),
+  (['قميص', 'بنطلون', 'جزمه', 'هدوم', 'لبس', 'تيشيرت', 'فستان', 'شوز'], [(kGroupPersonal, 'لبس')]),
+  (['طباعه', 'ورق', 'حبر', 'ادوات'], [(kGroupWork, 'أدوات وطباعة')]),
+];
+
+/// يفهم جملة المصروف ويرجّع اللي اتفهم بس — الباقي بيفضل فاضي.
+VoiceExpense parseVoiceExpense(
+  String text, {
+  required List<VoicePlace> places,
+  required List<VoicePerson> people,
+  required Map<String, List<String>> categories,
+  List<String> itemNames = const [],
+}) {
+  final v = VoiceExpense()..text = cleanLabel(text);
+  final disp = voiceTokens(text);
+  if (disp.isEmpty) return v;
+  final n = disp.map(normalizeAr).toList();
+  final used = List<bool>.filled(n.length, false);
+
+  bool markPrep(int i) {
+    if (i >= 0 && !used[i] && (n[i] == 'من' || n[i] == 'ل' || n[i] == 'لل' || n[i] == 'عشان' || n[i] == 'علشان' || n[i] == 'ع' || n[i] == 'على' || n[i] == 'علي' || n[i] == 'ب' || n[i] == 'في')) {
+      used[i] = true;
+      return true;
+    }
+    return false;
+  }
+
+  // ١) اليوم
+  for (var i = 0; i < n.length; i++) {
+    final t = n[i];
+    if ((t == 'اول' || t == 'أول') && i + 1 < n.length && (n[i + 1] == 'امبارح' || n[i + 1] == 'امس')) {
+      v.dayOffset = -2;
+      _vMark(used, i, 2);
+    } else if (!used[i] && (t == 'امبارح' || t == 'امس' || t == 'بالامس')) {
+      v.dayOffset = -1;
+      used[i] = true;
+    } else if (!used[i] && (t == 'النهارده' || t == 'انهارده' || t == 'النهاردة' || t == 'اليوم')) {
+      v.dayOffset ??= 0;
+      used[i] = true;
+    }
+  }
+
+  // ٢) المكان بالاسم — الأسماء اللي أكتر من كلمة الأول، وبعدين الباقي
+  // (من غير ما «كاش» في «فودافون كاش» تتفهم إنها الكاش)
+  var f = _vFind(disp, used, places.map((p) => p.name).where((x) => cleanLabel(x).contains(' ')));
+  if (f == null) {
+    final masked = List<bool>.of(used);
+    for (final kw in _vKindWords.where((k) => k.$1.contains(' '))) {
+      final h = _vFind(disp, masked, [kw.$1]);
+      if (h != null) _vMark(masked, h.$2, h.$3);
+    }
+    f = _vFind(disp, masked, places.map((p) => p.name));
+  }
+  final fp = f;
+  if (fp != null) {
+    final p = places.firstWhere((x) => sameLabel(x.name, fp.$1));
+    v.placeId = p.id;
+    _vMark(used, fp.$2, fp.$3);
+    markPrep(fp.$2 - 1);
+  } else {
+    // ٣) المكان بنوعه (لو في مكان واحد بس من النوع ده)
+    for (final kw in _vKindWords) {
+      final hit = _vFind(disp, used, [kw.$1]);
+      if (hit == null) continue;
+      if (kw.$3) {
+        final pre = hit.$2 > 0 ? n[hit.$2 - 1] : '';
+        final glued = n[hit.$2].startsWith('ب');
+        if (pre != 'من' && pre != 'ب' && !glued) continue;
+      }
+      final ofKind = places.where((p) => p.kind == kw.$2).toList();
+      _vMark(used, hit.$2, hit.$3);
+      markPrep(hit.$2 - 1);
+      if (ofKind.length == 1) v.placeId = ofKind.first.id;
+      break;
+    }
+  }
+
+  // ٤) الشخص (فرد الأسرة)
+  final pf = _vFind(disp, used, people.map((p) => p.name));
+  if (pf != null) {
+    v.personId = people.firstWhere((x) => sameLabel(x.name, pf.$1)).id;
+    _vMark(used, pf.$2, pf.$3);
+    markPrep(pf.$2 - 1);
+  }
+
+  // ٥) البند بالاسم (من البنود اللي عندك)
+  String? catGroup;
+  final allCats = <String, String>{}; // بند ← نوعه
+  for (final g in kGroups) {
+    for (final c in categories[g] ?? const <String>[]) {
+      allCats.putIfAbsent(c, () => g);
+    }
+  }
+  final generic = {'تانية', 'تانيه', 'اخرى', 'أخرى'};
+  final cf = _vFind(disp, used, allCats.keys.where((c) => !generic.contains(normalizeAr(c))));
+  if (cf != null) {
+    v.category = cf.$1;
+    catGroup = allCats[cf.$1];
+    _vMark(used, cf.$2, cf.$3);
+  }
+
+  // ٦) النوع: شخصي / شغل / بيت
+  for (var i = 0; i < n.length; i++) {
+    if (used[i]) continue;
+    final vs = _vVariants(n[i]);
+    String? g;
+    if (vs.contains('بيت')) g = kGroupHome;
+    if (vs.contains('شغل')) g = kGroupWork;
+    if (vs.contains('شخصي')) g = kGroupPersonal;
+    if (g != null) {
+      v.group = g;
+      used[i] = true;
+      markPrep(i - 1);
+      break;
+    }
+  }
+  if (v.category != null) {
+    if (v.group == null) {
+      v.group = catGroup;
+    } else if (v.group != catGroup) {
+      // البند ده مش في النوع اللي اتقال — دوّر على نفس الاسم جوه النوع ده
+      String? same;
+      for (final c in categories[v.group!] ?? const <String>[]) {
+        if (sameLabel(c, v.category!)) same = c;
+      }
+      v.category = same;
+    }
+  }
+
+  // ٧) المبالغ
+  final spans = <(_VNum, bool total, bool hasB)>[];
+  var i = 0;
+  while (i < n.length) {
+    if (used[i]) {
+      i++;
+      continue;
+    }
+    final num = _vNumberAt(n, i);
+    if (num == null || num.end > n.length || List.generate(num.end - i, (k) => used[i + k]).any((x) => x)) {
+      i++;
+      continue;
+    }
+    var end = num.end;
+    final next = end < n.length ? n[end] : '';
+    if (_vQtyUnits.contains(next) || _vQtyUnits.contains(_vKey(next))) {
+      i = end; // كمية (٢ كيلو) — جزء من اسم الصنف
+      continue;
+    }
+    final prev = i > 0 && !used[i - 1] ? n[i - 1] : '';
+    final hasB = num.bPrefix || prev == 'ب' || prev == 'بحوالي';
+    final cur = _vCurrency.contains(next);
+    final tot = _vTotalWords.contains(prev) || (i > 1 && _vTotalWords.contains(n[i - 2]) && prev == 'ب');
+    final verb = _vPayVerbs.contains(prev);
+    if (num.words && !hasB && !cur && !tot && !verb) {
+      i = end; // رقم بالكلام من غير «بـ» ولا «جنيه» — غالبًا عدد مش فلوس
+      continue;
+    }
+    var val = num.value;
+    if (cur) {
+      end++;
+      // «خمسة جنيه ونص»
+      if (end < n.length && (n[end] == 'ونص' || (n[end] == 'و' && end + 1 < n.length && n[end + 1] == 'نص'))) {
+        val += 0.5;
+        end += n[end] == 'و' ? 2 : 1;
+      }
+    }
+    if (val <= 0) {
+      i = end;
+      continue;
+    }
+    _vMark(used, i, end - i);
+    if (prev == 'ب' || prev == 'بحوالي') used[i - 1] = true;
+    if (tot) {
+      used[i - 1] = true;
+      if (prev == 'ب' && i > 1) used[i - 2] = true;
+    }
+    spans.add((_VNum(val, i, end, num.words, num.bPrefix), tot, hasB));
+    i = end;
+  }
+
+  // ٨) الأصناف
+  final segs = <({List<String> words, int end})>[];
+  var curSeg = <String>[];
+  var curEnd = -1;
+  void close() {
+    if (curSeg.isNotEmpty) segs.add((words: List.of(curSeg), end: curEnd));
+    curSeg = [];
+  }
+
+  final knownItems = {for (final x in itemNames) _vKey(cleanLabel(x)): x};
+  final spanBySeg = <int, int>{};
+  for (var k = 0; k < n.length; k++) {
+    if (used[k]) {
+      close();
+      continue;
+    }
+    var t = n[k];
+    var d = disp[k];
+    if (_vSkip.contains(t)) continue;
+    if (_vClose.contains(t) || _vCurrency.contains(t) || _vTotalWords.contains(t)) {
+      close();
+      continue;
+    }
+    if (t.startsWith('و') && t.length >= 3 && !_vKeepWaw.contains(_vKey(t)) && !knownItems.containsKey(_vKey(t)) &&
+        (curSeg.isNotEmpty || segs.isNotEmpty)) {
+      close();
+      t = t.substring(1);
+      d = d.substring(1);
+      if (_vSkip.contains(t) || _vClose.contains(t)) continue;
+    }
+    curSeg.add(d);
+    curEnd = k;
+  }
+  close();
+  // المبالغ اللي بعد الصنف على طول بـ «بـ»: «عيش بعشرين وجبنة بخمسة وستين»
+  for (var s = 0; s < spans.length; s++) {
+    final sp = spans[s];
+    if (sp.$2 || !sp.$3) continue;
+    for (var g = segs.length - 1; g >= 0; g--) {
+      if (segs[g].end < sp.$1.start) {
+        // مفيش حاجة بينهم غير «بـ»
+        var ok = true;
+        for (var k = segs[g].end + 1; k < sp.$1.start; k++) {
+          if (!(n[k] == 'ب' || n[k] == 'بحوالي' || _vSkip.contains(n[k]))) ok = false;
+        }
+        if (ok && !spanBySeg.containsKey(g)) spanBySeg[g] = s;
+        break;
+      }
+    }
+  }
+  final totals = spans.where((x) => x.$2).toList();
+  final multi = spans.length >= 2;
+  for (var g = 0; g < segs.length; g++) {
+    var name = cleanLabel(segs[g].words.join(' '));
+    final words = name.split(' ');
+    if (words.isNotEmpty) {
+      final w0 = normalizeAr(words.first);
+      if (w0.startsWith('ال') && w0.length > 4) words[0] = words.first.substring(2);
+      name = words.join(' ');
+    }
+    if (name.isEmpty || RegExp(r'^[\d.\s]+$').hasMatch(name)) continue;
+    if (normalizeAr(name).length < 2) continue;
+    if (v.category != null && sameLabel(name, v.category!)) continue;
+    name = knownItems[_vKey(name)] ?? name;
+    if (v.items.any((x) => sameLabel(x.name, name))) continue;
+    int? a;
+    if (multi && spanBySeg.containsKey(g)) {
+      a = (spans[spanBySeg[g]!].$1.value * 100).round();
+    }
+    v.items.add(VoiceItem(name, a));
+    if (v.items.length >= 12) break;
+  }
+
+  // ٩) المبلغ الإجمالي
+  if (totals.isNotEmpty) {
+    v.amount = (totals.last.$1.value * 100).round();
+  } else if (spans.length == 1) {
+    v.amount = (spans.first.$1.value * 100).round();
+  } else if (spans.length > 1) {
+    v.amount = spans.fold<int>(0, (s, x) => s + (x.$1.value * 100).round());
+  }
+
+  // ١٠) البند بالتخمين (لو ما اتقالش) — بس لو البند موجود عندك فعلًا.
+  // لو النوع اتقال ← من بنود النوع ده بس؛ لو لأ ← النوع الطبيعي للكلمة (العيش للبيت، القهوة شخصي)
+  if (v.category == null) {
+    bool has(String g, String c) => (categories[g] ?? const <String>[]).any((x) => sameLabel(x, c));
+    (String, String)? pick;
+    outer:
+    for (var k = 0; k < n.length; k++) {
+      final vs = _vVariants(n[k]);
+      for (final h in _vCatHints) {
+        if (!h.$1.any(vs.contains)) continue;
+        for (final c in h.$2) {
+          if ((v.group == null || c.$1 == v.group) && has(c.$1, c.$2)) {
+            pick = c;
+            break outer;
+          }
+        }
+      }
+    }
+    if (pick != null) {
+      final pk = pick;
+      v.group ??= pk.$1;
+      v.category = (categories[pk.$1] ?? const <String>[]).firstWhere((x) => sameLabel(x, pk.$2));
+    }
+  }
+  return v;
+}
+// VOICE-PARSER-END
+
+// ==================== v7: تسجيل المصروف بالصوت — شاشة السماع ====================
+
+/// خدمة الكلام (واحدة للبرنامج كله). الصوت مش بيتحفظ — بيتحول لكتابة بس.
+final stt.SpeechToText voiceStt = stt.SpeechToText();
+
+class VoiceListenSheet extends StatefulWidget {
+  const VoiceListenSheet({super.key});
+  @override
+  State<VoiceListenSheet> createState() => _VoiceListenSheetState();
+}
+
+class _VoiceListenSheetState extends State<VoiceListenSheet> {
+  String text = '';
+  String? err;
+  bool starting = true;
+  bool listening = false;
+  bool micBlocked = false; // المايك مقفول نهائي ← زرار الإعدادات
+  String? warn;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void dispose() {
+    voiceStt.errorListener = null;
+    voiceStt.statusListener = null;
+    if (voiceStt.isListening) voiceStt.cancel();
+    super.dispose();
+  }
+
+  String _errText(String code) {
+    switch (code) {
+      case 'error_permission':
+      case 'error_insufficient_permissions':
+        return 'البرنامج مش مسموح له يستخدم المايك. اسمح له بالمايك وجرّب تاني.';
+      case 'error_no_match':
+      case 'error_speech_timeout':
+        return 'مسمعتش كلام واضح. قرّب الموبايل واتكلم تاني.';
+      case 'error_network':
+      case 'error_network_timeout':
+      case 'error_server':
+      case 'error_server_disconnected':
+        return 'خدمة الكلام محتاجة نت. أو نزّل العربي يشتغل من غير نت: تطبيق Google ← الإعدادات ← الصوت ← التعرّف على الكلام بدون اتصال ← العربية (مصر).';
+      case 'error_language_not_supported':
+      case 'error_language_unavailable':
+        return 'العربي مش متاح في خدمة الكلام على الموبايل ده. نزّل «العربية (مصر)» من: تطبيق Google ← الإعدادات ← الصوت.';
+      case 'error_busy':
+      case 'error_too_many_requests':
+      case 'error_recognizer_busy':
+        return 'خدمة الكلام مشغولة. استنى ثانية وجرّب تاني.';
+      case 'error_speech_recognizer_disabled':
+        return 'خدمة الكلام مقفولة على الموبايل. فعّل تطبيق Google (أو Speech Services by Google) وجرّب تاني.';
+      default:
+        return 'حصلت مشكلة في التسجيل ($code). جرّب تاني.';
+    }
+  }
+
+  void _onError(SpeechRecognitionError e) {
+    if (!mounted) return;
+    setState(() {
+      listening = false;
+      starting = false;
+      // لو في كلام اتفهم قبل الغلط، نسيبه يتستخدم
+      if (text.trim().isEmpty || e.errorMsg != 'error_no_match') err = _errText(e.errorMsg);
+      if (e.errorMsg == 'error_permission' || e.errorMsg == 'error_insufficient_permissions') micBlocked = true;
+    });
+  }
+
+  void _onStatus(String s) {
+    if (!mounted) return;
+    if (s == 'done' || s == 'notListening' || s == 'doneNoResult') {
+      setState(() => listening = false);
+    } else if (s == 'listening') {
+      setState(() => listening = true);
+    }
+  }
+
+  Future<void> _start() async {
+    setState(() {
+      err = null;
+      warn = null;
+      text = '';
+      starting = true;
+      listening = false;
+      micBlocked = false;
+    });
+    voiceStt.errorListener = _onError;
+    voiceStt.statusListener = _onStatus;
+    var ok = false;
+    try {
+      ok = await voiceStt.initialize(onError: _onError, onStatus: _onStatus);
+    } catch (_) {
+      ok = false;
+    }
+    voiceStt.errorListener = _onError;
+    voiceStt.statusListener = _onStatus;
+    if (!mounted) return;
+    if (!ok) {
+      var denied = false;
+      try {
+        final st = await Permission.microphone.status;
+        denied = !st.isGranted;
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        starting = false;
+        micBlocked = denied;
+        err = denied
+            ? 'البرنامج مش مسموح له يستخدم المايك. اسمح له بالمايك من الإعدادات وجرّب تاني.'
+            : 'مفيش خدمة تحويل الكلام لكتابة على الموبايل ده. نزّل أو فعّل تطبيق Google (أو Speech Services by Google) من Play وجرّب تاني.';
+      });
+      return;
+    }
+    // العربي (مصر) لو موجود، وإلا أي عربي
+    String? loc;
+    var noArabic = false;
+    try {
+      final ls = await voiceStt.locales();
+      String norm(String s) => s.replaceAll('-', '_').toLowerCase();
+      for (final l in ls) {
+        if (norm(l.localeId) == 'ar_eg') loc = l.localeId;
+      }
+      if (loc == null) {
+        for (final l in ls) {
+          if (norm(l.localeId).startsWith('ar')) {
+            loc = l.localeId;
+            break;
+          }
+        }
+      }
+      noArabic = ls.isNotEmpty && loc == null;
+    } catch (_) {}
+    loc ??= 'ar_EG';
+    if (!mounted) return;
+    if (noArabic) {
+      warn = 'ممكن العربي مش متسطب في خدمة الكلام. لو الكلام طلع غلط نزّل «العربية (مصر)» من تطبيق Google ← الإعدادات ← الصوت.';
+    }
+    try {
+      await voiceStt.listen(
+        onResult: (r) {
+          if (!mounted) return;
+          setState(() {
+            text = r.recognizedWords;
+            err = null;
+            if (r.finalResult) listening = false;
+          });
+        },
+        listenOptions: stt.SpeechListenOptions(
+          localeId: loc,
+          partialResults: true,
+          cancelOnError: true,
+          listenMode: stt.ListenMode.dictation,
+          listenFor: const Duration(seconds: 45),
+          pauseFor: const Duration(seconds: 5),
+        ),
+      );
+      if (!mounted) return;
+      setState(() {
+        starting = false;
+        listening = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        starting = false;
+        listening = false;
+        err = 'مقدرتش أبدأ التسجيل. جرّب تاني.';
+      });
+    }
+  }
+
+  Future<void> _stop() async {
+    try {
+      await voiceStt.stop();
+    } catch (_) {}
+    if (mounted) setState(() => listening = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasText = text.trim().isNotEmpty;
+    final active = listening || starting;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(18, 16, 18, 14 + MediaQuery.of(context).viewInsets.bottom),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const Text('قول المصروف بصوتك', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 4),
+          const Text('مثلاً: «اشتريت عيش وجبنة بـ 85 جنيه من الكاش للبيت»',
+              style: TextStyle(color: C.muted, fontSize: 12.5)),
+          const SizedBox(height: 16),
+          Center(
+            child: GestureDetector(
+              onTap: active ? _stop : _start,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 250),
+                width: 92,
+                height: 92,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: (active ? C.emerald : C.gold).withValues(alpha: 0.18),
+                  border: Border.all(color: active ? C.emerald : C.gold, width: active ? 3 : 2),
+                ),
+                child: Icon(active ? Icons.mic_rounded : Icons.mic_none_rounded,
+                    size: 46, color: active ? C.emerald : C.gold),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            starting ? 'ثانية…' : (listening ? 'بسمعك… اتكلم ولما تخلص دوس «خلصت»' : (hasText ? 'ده اللي اتفهم — راجعه' : 'دوس على المايك واتكلم')),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: listening ? C.emerald : C.muted, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            constraints: const BoxConstraints(minHeight: 64),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: C.card,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: C.line),
+            ),
+            child: Text(hasText ? text : '…', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, height: 1.5)),
+          ),
+          if (warn != null) ...[
+            const SizedBox(height: 8),
+            Text(warn!, style: const TextStyle(color: C.gold, fontSize: 12.5)),
+          ],
+          if (err != null) ...[
+            const SizedBox(height: 8),
+            Text(err!, style: const TextStyle(color: C.red, fontSize: 13, fontWeight: FontWeight.w700)),
+            if (micBlocked)
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  onPressed: () => openAppSettings(),
+                  icon: const Icon(Icons.settings_rounded, color: C.gold),
+                  label: const Text('افتح الإعدادات', style: TextStyle(color: C.gold, fontWeight: FontWeight.w800)),
+                ),
+              ),
+          ],
+          const SizedBox(height: 6),
+          const Text('الكلام بيتحول لكتابة بخدمة Google اللي على موبايلك. الصوت مش بيتحفظ في البرنامج.',
+              style: TextStyle(color: C.muted, fontSize: 11.5)),
+          const SizedBox(height: 12),
+          Row(children: [
+            Expanded(
+              child: OutlinedButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('إلغاء'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (listening)
+              Expanded(
+                flex: 2,
+                child: FilledButton.icon(
+                  onPressed: _stop,
+                  icon: const Icon(Icons.stop_rounded),
+                  label: const Text('خلصت', style: TextStyle(fontWeight: FontWeight.w800)),
+                ),
+              )
+            else ...[
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: starting ? null : _start,
+                  icon: const Icon(Icons.replay_rounded),
+                  label: const Text('قول تاني'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 2,
+                child: FilledButton.icon(
+                  onPressed: hasText ? () => Navigator.pop(context, cleanLabel(text)) : null,
+                  icon: const Icon(Icons.edit_note_rounded),
+                  label: const Text('املا الخانات', style: TextStyle(fontWeight: FontWeight.w800)),
+                ),
+              ),
+            ],
+          ]),
+        ]),
+      ),
+    );
+  }
+}
+
 class TxnFormScreen extends StatefulWidget {
   final MoneyData data;
   final String type;
@@ -3947,6 +4815,10 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
   String? amountErr, placeErr, toErr, groupErr, catErr, personErr, itemsErr;
   /// «تفاصيل الصرف»: كل صف = اسم + مبلغ اختياري
   final List<({TextEditingController name, TextEditingController amount})> itemRows = [];
+  // v7: اللي اتملى بالصوت (للمراجعة)
+  String? voiceText;
+  List<String> voiceFilled = [], voiceMissing = [];
+  final Set<TextEditingController> voiceRowCtls = {};
 
   void addItemRow([String name = '', String amount = '']) {
     itemRows.add((name: TextEditingController(text: name), amount: TextEditingController(text: amount)));
@@ -4121,6 +4993,129 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
     d.learnItems(t);
     Navigator.pop(context, TxnFormResult(saved: t));
   }
+
+  /// v7: يفتح شاشة السماع، وبعدين يملا الخانات (من غير حفظ — انت تراجع وتدوس «سجّل»)
+  Future<void> openVoice() async {
+    FocusScope.of(context).unfocus();
+    final said = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => const VoiceListenSheet(),
+    );
+    if (said == null || said.trim().isEmpty || !mounted) return;
+    applyVoice(said);
+  }
+
+  void applyVoice(String said) {
+    final v = parseVoiceExpense(
+      said,
+      places: d.activePlaces.map((p) => VoicePlace(p.id, p.name, p.kind)).toList(),
+      people: d.people.where((p) => p.family).map((p) => VoicePerson(p.id, p.name)).toList(),
+      categories: d.categories,
+      itemNames: d.itemNames,
+    );
+    final filled = <String>[], missing = <String>[];
+    setState(() {
+      if (v.amount != null) {
+        amountCtl.text = money(v.amount!).replaceAll(',', '');
+        amountErr = null;
+        filled.add('المبلغ');
+      } else {
+        missing.add('المبلغ');
+      }
+      if (v.placeId != null) {
+        placeId = v.placeId;
+        placeErr = null;
+        filled.add('المكان');
+      } else {
+        final cur = placeId == null ? null : d.placeById(placeId!);
+        missing.add(cur == null ? 'المكان' : 'المكان (متساب على «${cur.name}»)');
+      }
+      if (v.group != null) {
+        if (v.group != group) category = '';
+        group = v.group!;
+        groupErr = null;
+        filled.add('النوع');
+      }
+      if (v.category != null) {
+        typingCat = false;
+        category = v.category!;
+        catErr = null;
+        filled.add('البند');
+      } else {
+        missing.add('البند');
+      }
+      if (v.personId != null) {
+        personId = v.personId!;
+        filled.add('لمين');
+      }
+      if (v.dayOffset != null) {
+        final now = DateTime.now();
+        date = DateTime(now.year, now.month, now.day).add(Duration(days: v.dayOffset!));
+        if (v.dayOffset != 0) filled.add('اليوم');
+      }
+      // لو قلت تاني: الأصناف اللي جت من الصوت قبل كده والصفوف الفاضية بتتشال
+      itemRows.removeWhere((r) {
+        final rm = voiceRowCtls.contains(r.name) || (r.name.text.trim().isEmpty && r.amount.text.trim().isEmpty);
+        if (rm) {
+          r.name.dispose();
+          r.amount.dispose();
+        }
+        return rm;
+      });
+      voiceRowCtls.clear();
+      for (final it in v.items) {
+        addItemRow(it.name, it.amount == null ? '' : money(it.amount!).replaceAll(',', ''));
+        voiceRowCtls.add(itemRows.last.name);
+      }
+      if (v.items.isNotEmpty) filled.add('الأصناف');
+      itemsErr = null;
+      noteCtl.text = v.text;
+      voiceText = v.text;
+      voiceFilled = filled;
+      voiceMissing = missing;
+    });
+  }
+
+  Widget voiceBar() => Padding(
+        padding: const EdgeInsets.only(top: 12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              side: BorderSide(color: C.gold.withValues(alpha: 0.7)),
+            ),
+            onPressed: openVoice,
+            icon: const Icon(Icons.mic_rounded, color: C.gold),
+            label: Text(voiceText == null ? 'قول المصروف بصوتك' : 'قول تاني بصوتك',
+                style: const TextStyle(color: C.gold, fontWeight: FontWeight.w800)),
+          ),
+          if (voiceText != null)
+            Container(
+              margin: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: C.gold.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: C.gold.withValues(alpha: 0.4)),
+              ),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text('اللي اتقال: «$voiceText»', style: const TextStyle(fontWeight: FontWeight.w700, height: 1.4)),
+                if (voiceFilled.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text('اتملى: ${voiceFilled.join('، ')}', style: const TextStyle(color: C.emerald, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                ],
+                if (voiceMissing.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text('ما اتفهمش: ${voiceMissing.join('، ')}', style: const TextStyle(color: C.gold, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                ],
+                const SizedBox(height: 4),
+                const Text('راجع الخانات وعدّل اللي محتاج، وبعدين دوس «سجّل». مفيش حاجة بتتسجل لوحدها.',
+                    style: TextStyle(color: C.muted, fontSize: 12)),
+              ]),
+            ),
+        ]),
+      );
 
   Widget chips(List<String> items, String sel, ValueChanged<String> on, {Color color = C.gold}) => Wrap(
         spacing: 8,
@@ -4423,6 +5418,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
             ),
           ]),
         ),
+        if (type == tExpense) voiceBar(),
         const SizedBox(height: 16),
         PlaceField(
           data: d,
