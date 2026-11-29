@@ -58,11 +58,14 @@ jobs:
             permission_handler: 11.4.0
             share_plus: 10.1.4
             open_filex: 4.7.0
+            # v7: تسجيل المصروف بالصوت (خدمة الكلام اللي على الموبايل)
+            speech_to_text: 7.5.0
 
           # نفس اللي في A2R Team: نسخ أندرويد من غير JNI
           dependency_overrides:
             path_provider_android: 2.2.23
             shared_preferences_android: 2.4.23
+            speech_to_text_platform_interface: 2.5.0
 
           dev_dependencies:
             flutter_test:
@@ -80,6 +83,14 @@ jobs:
           sed -i 's/android:label="a2r_money"/android:label="A2R Money"/' "$M"
           sed -i '/<application/i \    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>' "$M"
           sed -i 's/<application/<application android:allowBackup="false"/' "$M"
+          # v7: المايك + خدمة تحويل الكلام لكتابة (Android 11+ محتاج <queries> عشان يلاقي الخدمة)
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.RECORD_AUDIO"/>' "$M"
+          if grep -q '<queries>' "$M"; then
+            sed -i 's#<queries>#<queries>\n        <intent>\n            <action android:name="android.speech.RecognitionService"/>\n        </intent>#' "$M"
+          else
+            sed -i 's#</manifest>#    <queries>\n        <intent>\n            <action android:name="android.speech.RecognitionService"/>\n        </intent>\n    </queries>\n</manifest>#' "$M"
+          fi
+          grep -q 'android.permission.RECORD_AUDIO' "$M" && grep -q 'android.speech.RecognitionService' "$M" || { echo "::error::mic/speech manifest edit failed"; exit 1; }
           G=android/app/build.gradle.kts
           sed -i 's/applicationId = "[^"]*"/applicationId = "com.a2r.money"/' "$G"
           grep -q 'applicationId = "com.a2r.money"' "$G" || { echo "::error::applicationId not set"; exit 1; }
