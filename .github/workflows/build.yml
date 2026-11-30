@@ -60,6 +60,11 @@ jobs:
             open_filex: 4.7.0
             # v7: تسجيل المصروف بالصوت (خدمة الكلام اللي على الموبايل)
             speech_to_text: 7.5.0
+            # v9: التنبيهات (فواتير/أقساط/جمعيات/ميزانية) + صورة الفاتورة + اختصارات الأيقونة
+            flutter_local_notifications: 22.3.3
+            timezone: 0.11.2
+            image_picker: 1.2.4
+            quick_actions: 1.1.1
 
           # نفس اللي في A2R Team: نسخ أندرويد من غير JNI
           dependency_overrides:
@@ -96,6 +101,44 @@ jobs:
           grep -q 'applicationId = "com.a2r.money"' "$G" || { echo "::error::applicationId not set"; exit 1; }
           grep -q 'android:label="A2R Money"' "$M" && grep -q 'allowBackup="false"' "$M" && grep -q MANAGE_EXTERNAL_STORAGE "$M" || { echo "::error::manifest edit failed"; exit 1; }
           cat "$M"
+
+      - name: Configure Android (v9 notifications)
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          # v9: التنبيهات المتجدولة ترجع بعد ما الموبايل يقفل ويفتح (مفيش منبّه بالظبط — تنبيه تقريبي)
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>' "$M"
+          python3 - <<'PYV9'
+          import re
+          m = 'android/app/src/main/AndroidManifest.xml'
+          s = open(m, encoding='utf-8').read()
+          rc = ('        <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />\n'
+                '        <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">\n'
+                '            <intent-filter>\n'
+                '                <action android:name="android.intent.action.BOOT_COMPLETED"/>\n'
+                '                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>\n'
+                '                <action android:name="android.intent.action.QUICKBOOT_POWERON" />\n'
+                '                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>\n'
+                '            </intent-filter>\n'
+                '        </receiver>\n')
+          assert s.count('</application>') == 1, 'application end not found'
+          s = s.replace('</application>', rc + '    </application>', 1)
+          open(m, 'w', encoding='utf-8').write(s)
+          g = 'android/app/build.gradle.kts'
+          s = open(g, encoding='utf-8').read()
+          s, n = re.subn(r'(compileOptions \{\n)', r'\1        isCoreLibraryDesugaringEnabled = true\n', s, count=1)
+          assert n == 1, 'compileOptions not found'
+          s = s.rstrip('\n') + ('\n\ndependencies {\n'
+               '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n'
+               '    implementation("androidx.window:window:1.0.0")\n'
+               '    implementation("androidx.window:window-java:1.0.0")\n'
+               '}\n')
+          open(g, 'w', encoding='utf-8').write(s)
+          PYV9
+          G=android/app/build.gradle.kts
+          grep -q 'android.permission.RECEIVE_BOOT_COMPLETED' "$M" && grep -q 'ScheduledNotificationReceiver' "$M" && grep -q 'ScheduledNotificationBootReceiver' "$M" && grep -q 'MY_PACKAGE_REPLACED' "$M" || { echo "::error::notifications manifest edit failed"; exit 1; }
+          grep -q 'isCoreLibraryDesugaringEnabled = true' "$G" && grep -q 'desugar_jdk_libs:2.1.4' "$G" || { echo "::error::desugaring gradle edit failed"; exit 1; }
+          cat "$M"
+          cat "$G"
 
       - name: App icon (A2R Money)
         run: |
