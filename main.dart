@@ -16,6 +16,12 @@ import 'package:archive/archive.dart';
 // v7: تسجيل المصروف بالصوت
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:speech_to_text/speech_recognition_error.dart';
+// v9: التنبيهات + صورة الإيصال + اختصارات أيقونة التطبيق
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:timezone/data/latest.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
+import 'package:image_picker/image_picker.dart';
+import 'package:quick_actions/quick_actions.dart';
 
 const String kAppName = 'A2R Money';
 const String kAppVersion =
@@ -279,6 +285,16 @@ const String tRepay = 'repay'; // رد سلفة (لمكان)
 const String tBill = 'bill'; // دفع فاتورة (من مكان)
 const String tToPhone = 'tophone'; // تحويل للتليفون التاني (من مكان) — مش صرف
 const String tFromPhone = 'fromphone'; // استلام تحويل من التليفون الأساسي (لمكان) — مش دخل جديد
+// v9: أنواع جديدة — كلها مش «صرف» (مش بتدخل في إجمالي الصرف ولا الرسوم ولا الميزانية)
+const String tTrustIn = 'trustin'; // استلمت فلوس أمانة من شخص (لمكان) — مش دخل ليّا
+const String tTrustPay = 'trustpay'; // دفعت فاتورة لشخص من أمانته (من مكان) — مش صرف ليّا
+const String tTrustBack = 'trustback'; // رجّعت باقي الأمانة للشخص (من مكان)
+const String tSave = 'save'; // حطيت في التحويش (من مكان)
+const String tUnsave = 'unsave'; // سحبت من التحويش (لمكان)
+const String tJamPay = 'jampay'; // دفعت قسط جمعية (من مكان)
+const String tJamGet = 'jamget'; // قبضت الجمعية (لمكان)
+/// البند اللي بتتسجل عليه أقساط الديون (مصروف عادي من مكان)
+const String kInstCategory = 'أقساط';
 
 /// مصدر «إضافة رصيد» اللي بيتحسب استلام من الأساسي (لو اتسجل بإيد)
 const String kFromMainSource = 'من التليفون التاني';
@@ -295,6 +311,13 @@ const Map<String, String> kTypeLabels = {
   tBill: 'فاتورة',
   tToPhone: 'تحويل لتليفون تاني',
   tFromPhone: 'استلام من تليفون تاني',
+  tTrustIn: 'استلام أمانة',
+  tTrustPay: 'دفع من أمانة',
+  tTrustBack: 'رجوع باقي أمانة',
+  tSave: 'تحويش',
+  tUnsave: 'سحب من التحويش',
+  tJamPay: 'قسط جمعية',
+  tJamGet: 'قبض جمعية',
 };
 
 /// العمليات اللي الفلوس فيها «خارجة» من المكان
@@ -304,7 +327,11 @@ bool isOut(String type) =>
     type == tAdvance ||
     type == tBill ||
     type == tTransfer ||
-    type == tToPhone;
+    type == tToPhone ||
+    type == tTrustPay ||
+    type == tTrustBack ||
+    type == tSave ||
+    type == tJamPay;
 
 const String kPlaceCash = 'cash';
 const String kPlaceBank = 'bank';
@@ -458,20 +485,23 @@ class Bill {
   int dueDay; // يوم الاستحقاق في الشهر
   int usual; // المبلغ المعتاد (اختياري، 0 = مفيش)
   bool active;
+  String ownerId; // v9: '' = فاتورتي • غير كده = فاتورة شخص (بتتدفع من أمانته)
   Bill(
       {required this.id,
       required this.name,
       this.kind = 'بيت',
       this.dueDay = 1,
       this.usual = 0,
-      this.active = true});
+      this.active = true,
+      this.ownerId = ''});
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
         'kind': kind,
         'dueDay': dueDay,
         'usual': usual,
-        'active': active
+        'active': active,
+        if (ownerId.isNotEmpty) 'ownerId': ownerId,
       };
   factory Bill.fromJson(Map<String, dynamic> j) => Bill(
         id: '${j['id']}',
@@ -480,6 +510,7 @@ class Bill {
         dueDay: ((j['dueDay'] as num?)?.toInt() ?? 1).clamp(1, 31),
         usual: (j['usual'] as num?)?.toInt() ?? 0,
         active: j['active'] != false,
+        ownerId: '${j['ownerId'] ?? ''}',
       );
 
   /// يوم الاستحقاق الفعلي في شهر معين (٣١ في فبراير ← آخر يوم في الشهر)
@@ -487,6 +518,180 @@ class Bill {
     final f = monthFirst(mk);
     return DateTime(f.year, f.month, min(dueDay, daysInMonth(f.year, f.month)));
   }
+}
+
+// ==================== v9: متكرر • تحويش • جمعية • أقساط ====================
+
+int _i(dynamic v, [int def = 0]) => (v as num?)?.toInt() ?? def;
+
+/// يوم معين في شهر (٣١ في شهر ٣٠ يوم ← آخر يوم)
+DateTime dayIn(String mk, int day) {
+  final f = monthFirst(mk);
+  return DateTime(f.year, f.month, min(max(1, day), daysInMonth(f.year, f.month)));
+}
+
+/// الشهر اللي بعد/قبل (yyyy-mm)
+String addMonths(String mk, int n) {
+  final f = monthFirst(mk);
+  return monthKeyOf(DateTime(f.year, f.month + n, 1));
+}
+
+/// عدد الشهور من a لـ b (b − a)
+int monthsBetween(String a, String b) {
+  final x = monthFirst(a), y = monthFirst(b);
+  return (y.year - x.year) * 12 + (y.month - x.month);
+}
+
+/// مصروف متكرر (إيجار، نت، مصروف العيال…): بيظهر «مستني موافقتك» في يومه — عمره ما بيتسجل لوحده
+class Recurring {
+  String id, name, type, group, category, placeId, personId, note;
+  int amount, day;
+  bool active;
+  Recurring({
+    required this.id,
+    required this.name,
+    this.type = tExpense,
+    this.group = kGroupHome,
+    this.category = '',
+    this.placeId = '',
+    this.personId = '',
+    this.note = '',
+    this.amount = 0,
+    this.day = 1,
+    this.active = true,
+  });
+  Map<String, dynamic> toJson() => {
+        'id': id, 'name': name, 'type': type, 'group': group, 'category': category, 'placeId': placeId,
+        'personId': personId, 'note': note, 'amount': amount, 'day': day, 'active': active,
+      };
+  factory Recurring.fromJson(Map<String, dynamic> j) => Recurring(
+        id: '${j['id']}',
+        name: '${j['name'] ?? ''}',
+        type: j['type'] == tWithdraw ? tWithdraw : tExpense,
+        group: '${j['group'] ?? kGroupHome}',
+        category: '${j['category'] ?? ''}',
+        placeId: '${j['placeId'] ?? ''}',
+        personId: '${j['personId'] ?? ''}',
+        note: '${j['note'] ?? ''}',
+        amount: _i(j['amount']),
+        day: _i(j['day'], 1).clamp(1, 31),
+        active: j['active'] != false,
+      );
+  String refFor(String mk) => 'rc:$id:$mk';
+}
+
+/// حصالة / هدف تحويش: الفلوس بتتنقل من مكان للحصالة (مش صرف)
+class Goal {
+  String id, name;
+  int target;
+  bool active;
+  Goal({required this.id, required this.name, this.target = 0, this.active = true});
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'target': target, 'active': active};
+  factory Goal.fromJson(Map<String, dynamic> j) =>
+      Goal(id: '${j['id']}', name: '${j['name'] ?? ''}', target: _i(j['target']), active: j['active'] != false);
+}
+
+/// جمعية: قسط كل شهر × عدد الأعضاء — في شهر دورك بتقبض القسط × العدد
+class Jamiya {
+  String id, name, startMonth, turnMonth;
+  int installment, members, payDay;
+  bool active;
+  Jamiya({
+    required this.id,
+    required this.name,
+    required this.startMonth,
+    required this.turnMonth,
+    this.installment = 0,
+    this.members = 10,
+    this.payDay = 1,
+    this.active = true,
+  });
+  Map<String, dynamic> toJson() => {
+        'id': id, 'name': name, 'startMonth': startMonth, 'turnMonth': turnMonth,
+        'installment': installment, 'members': members, 'payDay': payDay, 'active': active,
+      };
+  factory Jamiya.fromJson(Map<String, dynamic> j) => Jamiya(
+        id: '${j['id']}',
+        name: '${j['name'] ?? ''}',
+        startMonth: '${j['startMonth'] ?? monthKeyOf(DateTime.now())}',
+        turnMonth: '${j['turnMonth'] ?? monthKeyOf(DateTime.now())}',
+        installment: _i(j['installment']),
+        members: max(1, _i(j['members'], 10)),
+        payDay: _i(j['payDay'], 1).clamp(1, 31),
+        active: j['active'] != false,
+      );
+  String get endMonth => addMonths(startMonth, members - 1);
+  int get payout => installment * members;
+  bool covers(String mk) => monthsBetween(startMonth, mk) >= 0 && monthsBetween(mk, endMonth) >= 0;
+}
+
+/// قسط / دين عليا: كل دفعة = مصروف عادي من مكان (بند «أقساط»)
+class Debt {
+  String id, name, startMonth;
+  int total, installment, dueDay;
+  bool active;
+  Debt({
+    required this.id,
+    required this.name,
+    required this.startMonth,
+    this.total = 0,
+    this.installment = 0,
+    this.dueDay = 1,
+    this.active = true,
+  });
+  Map<String, dynamic> toJson() => {
+        'id': id, 'name': name, 'startMonth': startMonth, 'total': total,
+        'installment': installment, 'dueDay': dueDay, 'active': active,
+      };
+  factory Debt.fromJson(Map<String, dynamic> j) => Debt(
+        id: '${j['id']}',
+        name: '${j['name'] ?? ''}',
+        startMonth: '${j['startMonth'] ?? monthKeyOf(DateTime.now())}',
+        total: _i(j['total']),
+        installment: _i(j['installment']),
+        dueDay: _i(j['dueDay'], 1).clamp(1, 31),
+        active: j['active'] != false,
+      );
+}
+
+/// حالة الميزانية لبند في الشهر
+class BudgetState {
+  final String key;
+  final int limit, spent;
+  const BudgetState(this.key, this.limit, this.spent);
+  int get pct => limit <= 0 ? 0 : (spent * 100 ~/ limit);
+  /// 0 = تمام • 80 = قرّب • 100 = خلص/عدّى
+  int get level => pct >= 100 ? 100 : (pct >= 80 ? 80 : 0);
+}
+
+/// أمانة شخص في شهر
+class TrustMonth {
+  final int opening, received, paid, returned;
+  const TrustMonth(this.opening, this.received, this.paid, this.returned);
+  int get closing => opening + received - paid - returned;
+  /// لو بالسالب: «ليا عنده»
+  int get owesMe => closing < 0 ? -closing : 0;
+  int get remaining => closing > 0 ? closing : 0;
+}
+
+/// تنبيه متجدول
+class ReminderItem {
+  final int id;
+  final DateTime when;
+  final String title, body;
+  const ReminderItem(this.id, this.when, this.title, this.body);
+}
+
+String trustBalText(int bal) =>
+    bal < 0 ? 'ليا عنده ${egp(-bal)}' : (bal == 0 ? 'مفيش رصيد' : 'معايا من فلوسه ${egp(bal)}');
+
+int stableId(String s) {
+  var h = 0x811c9dc5;
+  for (final c in s.codeUnits) {
+    h ^= c;
+    h = (h * 0x01000193) & 0x7fffffff;
+  }
+  return h;
 }
 
 /// صنف جوه مصروف («تفاصيل الصرف»): اسم + مبلغ اختياري (بالقروش، null = من غير مبلغ)
@@ -522,6 +727,7 @@ class Txn {
   List<TxnItem> items; // «تفاصيل الصرف» (اختياري)
   String authorId; // v6: لو اتسجلت من تليفون تاني ← رقم التليفون اللي سجّلها
   String authorName; // v6: اسم التليفون اللي سجّلها
+  String photo; // v9: اسم صورة الإيصال (على التليفون ده بس — مش بتتبعت في النسخة)
   bool pending = false; // v6 (مش بيتحفظ): سجّلتها لتليفون تاني ولسه ماوصلتلوش
   Txn({
     required this.id,
@@ -541,6 +747,7 @@ class Txn {
     List<TxnItem>? items,
     this.authorId = '',
     this.authorName = '',
+    this.photo = '',
   })  : createdAt = createdAt ?? DateTime.now().toIso8601String(),
         items = items ?? [];
 
@@ -562,6 +769,7 @@ class Txn {
         if (items.isNotEmpty) 'items': items.map((e) => e.toJson()).toList(),
         if (authorId.isNotEmpty) 'authorId': authorId,
         if (authorName.isNotEmpty) 'authorName': authorName,
+        if (photo.isNotEmpty) 'photo': photo,
       };
   factory Txn.fromJson(Map<String, dynamic> j) => Txn(
         id: '${j['id']}',
@@ -583,6 +791,7 @@ class Txn {
             : null,
         authorId: '${j['authorId'] ?? ''}',
         authorName: cleanLabel('${j['authorName'] ?? ''}'),
+        photo: '${j['photo'] ?? ''}',
       );
   Txn copy() => Txn.fromJson(toJson())..pending = pending;
 
@@ -749,6 +958,8 @@ class MonthSummary {
   int transfers = 0;
   int toPhone = 0; // اتحول للتليفون التاني (مش صرف)
   int fromPhone = 0; // اتاستلم من الأساسي (مش صرف ولا دخل جديد)
+  // v9 (كلها مش صرف)
+  int trustIn = 0, trustPay = 0, trustBack = 0, saved = 0, unsaved = 0, jamPaid = 0, jamGot = 0;
   final Map<String, int> byGroup = {};
   final Map<String, int> byCategory = {}; // «المجموعة • البند»
   final Map<String, int> byPerson = {}; // اسم الفرد ← المصروف
@@ -766,6 +977,13 @@ class MonthSummary {
     transfers += o.transfers;
     toPhone += o.toPhone;
     fromPhone += o.fromPhone;
+    trustIn += o.trustIn;
+    trustPay += o.trustPay;
+    trustBack += o.trustBack;
+    saved += o.saved;
+    unsaved += o.unsaved;
+    jamPaid += o.jamPaid;
+    jamGot += o.jamGot;
     count += o.count;
     void mrg(Map<String, int> a, Map<String, int> b) =>
         b.forEach((k, v) => a[k] = (a[k] ?? 0) + v);
@@ -818,6 +1036,27 @@ MonthSummary summarize(
         break;
       case tTransfer:
         s.transfers += t.amount;
+        break;
+      case tTrustIn:
+        s.trustIn += t.amount;
+        break;
+      case tTrustPay:
+        s.trustPay += t.amount;
+        break;
+      case tTrustBack:
+        s.trustBack += t.amount;
+        break;
+      case tSave:
+        s.saved += t.amount;
+        break;
+      case tUnsave:
+        s.unsaved += t.amount;
+        break;
+      case tJamPay:
+        s.jamPaid += t.amount;
+        break;
+      case tJamGet:
+        s.jamGot += t.amount;
         break;
     }
     if (t.isSpend) {
@@ -877,6 +1116,23 @@ class MoneyData {
   Map<String, Map<String, dynamic>> outbox;
   /// v6: أرقام المصروفات اللي جاتلي من تليفون تاني واتسجلت عندي (عشان ماتتسجلش مرتين أبدًا)
   List<String> peerSeen;
+  // ---------- v9 (كلها اختيارية: النسخ القديمة بتفتح عادي) ----------
+  /// ميزانية الشهر لكل بند: «النوع • البند» ← قروش
+  Map<String, int> budgets;
+  /// آخر تنبيه ميزانية اتبعت: «شهر|بند» ← 80 أو 100 (على التليفون ده بس)
+  Map<String, int> budgetSent;
+  List<Recurring> recurring;
+  /// المتكرر اللي قلت عليه «مش الشهر ده»: «id|شهر» ← skip (على التليفون ده بس)
+  Map<String, String> recurDone;
+  List<Goal> goals;
+  List<Jamiya> jamiyas;
+  List<Debt> debts;
+  /// الناس اللي بيدّوني فلوس أمانة (أرقام من قايمة الناس) — مفيش أسامي جاهزة
+  List<String> trustPeople;
+  /// آخر الشهر: «شخص|شهر» ← carry (يترحّل) أو back (رجّعته)
+  Map<String, String> trustEnd;
+  bool remindersOn; // التنبيهات (على التليفون ده بس)
+  String transferInPlaceId; // المكان اللي التحويلات بتدخله على طول ('' = اسأل)
 
   MoneyData({
     required this.phoneId,
@@ -905,7 +1161,27 @@ class MoneyData {
     this.pinLockUntil = '',
     Map<String, Map<String, dynamic>>? outbox,
     List<String>? peerSeen,
-  })  : peers = peers ?? {},
+    Map<String, int>? budgets,
+    Map<String, int>? budgetSent,
+    List<Recurring>? recurring,
+    Map<String, String>? recurDone,
+    List<Goal>? goals,
+    List<Jamiya>? jamiyas,
+    List<Debt>? debts,
+    List<String>? trustPeople,
+    Map<String, String>? trustEnd,
+    this.remindersOn = false,
+    this.transferInPlaceId = '',
+  })  : budgets = budgets ?? {},
+        budgetSent = budgetSent ?? {},
+        recurring = recurring ?? [],
+        recurDone = recurDone ?? {},
+        goals = goals ?? [],
+        jamiyas = jamiyas ?? [],
+        debts = debts ?? [],
+        trustPeople = trustPeople ?? [],
+        trustEnd = trustEnd ?? {},
+        peers = peers ?? {},
         outbox = outbox ?? {},
         peerSeen = peerSeen ?? [],
         sources = sources ?? [],
@@ -982,6 +1258,18 @@ class MoneyData {
         if (pinLockUntil.isNotEmpty) 'pinLockUntil': pinLockUntil,
         if (outbox.isNotEmpty) 'outbox': outbox,
         if (peerSeen.isNotEmpty) 'peerSeen': peerSeen,
+        if (budgets.isNotEmpty) 'budgets': budgets,
+        if (budgetSent.isNotEmpty) 'budgetSent': budgetSent,
+        if (recurring.isNotEmpty) 'recurring': recurring.map((e) => e.toJson()).toList(),
+        if (recurDone.isNotEmpty) 'recurDone': recurDone,
+        if (goals.isNotEmpty) 'goals': goals.map((e) => e.toJson()).toList(),
+        if (jamiyas.isNotEmpty) 'jamiyas': jamiyas.map((e) => e.toJson()).toList(),
+        if (debts.isNotEmpty) 'debts': debts.map((e) => e.toJson()).toList(),
+        if (trustPeople.isNotEmpty) 'trustPeople': trustPeople,
+        if (trustEnd.isNotEmpty) 'trustEnd': trustEnd,
+        if (remindersOn) 'remindersOn': true,
+        if (transferInPlaceId.isNotEmpty) 'transferInPlaceId': transferInPlaceId,
+        if (trIgnored.isNotEmpty) 'trIgnored': trIgnored,
       };
 
   factory MoneyData.fromJson(Map<String, dynamic> j) {
@@ -1051,7 +1339,28 @@ class MoneyData {
       pinLockUntil: '${j['pinLockUntil'] ?? ''}',
       outbox: _outboxFrom(j['outbox']),
       peerSeen: (j['peerSeen'] is List) ? [for (final e in j['peerSeen'] as List) '$e'] : null,
-    );
+      budgets: _intMap(j['budgets']),
+      budgetSent: _intMap(j['budgetSent']),
+      recurring: l('recurring', Recurring.fromJson),
+      recurDone: (j['recurDone'] is Map) ? (j['recurDone'] as Map).map((k, v) => MapEntry('$k', '$v')) : null,
+      goals: l('goals', Goal.fromJson),
+      jamiyas: l('jamiyas', Jamiya.fromJson),
+      debts: l('debts', Debt.fromJson),
+      trustPeople: (j['trustPeople'] is List) ? [for (final e in j['trustPeople'] as List) '$e'] : null,
+      trustEnd: (j['trustEnd'] is Map) ? (j['trustEnd'] as Map).map((k, v) => MapEntry('$k', '$v')) : null,
+      remindersOn: j['remindersOn'] == true,
+      transferInPlaceId: '${j['transferInPlaceId'] ?? ''}',
+    )..trIgnored = (j['trIgnored'] is List) ? [for (final e in j['trIgnored'] as List) '$e'] : [];
+  }
+
+  static Map<String, int> _intMap(dynamic raw) {
+    final out = <String, int>{};
+    if (raw is Map) {
+      raw.forEach((k, v) {
+        if (v is num) out['$k'] = v.toInt();
+      });
+    }
+    return out;
   }
 
   static Map<String, Map<String, dynamic>> _outboxFrom(dynamic raw) {
@@ -1150,6 +1459,15 @@ class MoneyData {
       j.remove(k);
     }
     j['phoneName'] = badgeName;
+    // v9: صور الإيصالات مش بتتبعت (عشان النسخة تفضل صغيرة) + إعدادات التليفون ده بس
+    if (j['txns'] is List) {
+      for (final t in (j['txns'] as List).whereType<Map>()) {
+        t.remove('photo');
+      }
+    }
+    for (final k in ['budgetSent', 'remindersOn', 'transferInPlaceId', 'recurDone', 'trIgnored']) {
+      j.remove(k);
+    }
     // v6: المصروفات اللي جاتلي من التليفون التاني واتسجلت (عشان يعرف إنها وصلت حتى لو مسحتها بعدين)
     if (peerSeen.isNotEmpty) j['gotEntries'] = List<String>.from(peerSeen);
     j['balances'] = {for (final p in places) p.id: balanceOf(p.id)};
@@ -1447,7 +1765,7 @@ class MoneyData {
   // ---------- الفواتير ----------
   Txn? billPayment(String billId, String mk) {
     for (final t in txns) {
-      if (t.type == tBill && t.billId == billId && t.billMonth == mk) return t;
+      if ((t.type == tBill || t.type == tTrustPay) && t.billId == billId && t.billMonth == mk) return t;
     }
     return null;
   }
@@ -1482,6 +1800,323 @@ class MoneyData {
       if (diff <= days) out.add(b);
     }
     return out;
+  }
+
+  // ==================== v9 ====================
+
+  // ---------- (A) التحويل جوه النسخة العادية ----------
+  /// التحويلات اللي التليفون التاني عملها لي وموجودة جوه نسخته (snapshot أو الشهور).
+  /// بترجع نفس شكل ملف التحويل، ومن غير اللي اتسجل قبل كده (بالرقم) أو اللي قلت «تجاهله».
+  /// من أول الشهر اللي فات بس (عشان التحويلات القديمة اللي اتسجلت بالطريقة القديمة ماتطلعش).
+  List<Map<String, dynamic>> transfersFromCopy(Map j, {DateTime? today}) {
+    final pid = '${j['phoneId'] ?? ''}';
+    if (pid.isEmpty || pid == phoneId) return const [];
+    final name = cleanLabel('${j['phoneName'] ?? ''}');
+    final from = isoDate(monthFirst(addMonths(monthKeyOf(today ?? DateTime.now()), -1)));
+    final lists = <List>[];
+    if (j['snapshot'] is Map && (j['snapshot'] as Map)['txns'] is List) lists.add((j['snapshot'] as Map)['txns'] as List);
+    if (j['data'] is Map && (j['data'] as Map)['txns'] is List) lists.add((j['data'] as Map)['txns'] as List);
+    if (j['months'] is List) {
+      for (final m in (j['months'] as List).whereType<Map>()) {
+        if (m['txns'] is List) lists.add(m['txns'] as List);
+      }
+    }
+    if (j['txns'] is List) lists.add(j['txns'] as List);
+    final out = <String, Map<String, dynamic>>{};
+    for (final l in lists) {
+      for (final t in l.whereType<Map>()) {
+        if (t['type'] != tToPhone) continue;
+        final id = '${t['id'] ?? ''}';
+        final amt = (t['amount'] as num?)?.toInt() ?? 0;
+        final date = '${t['date'] ?? ''}';
+        if (id.isEmpty || amt <= 0 || !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date)) continue;
+        if (date.compareTo(from) < 0) continue;
+        if (hasReceivedTransfer(id) || trIgnored.contains(id) || out.containsKey(id)) continue;
+        out[id] = {
+          'app': kAppName,
+          'type': 'transfer',
+          'format': 1,
+          'id': id,
+          'amount': amt,
+          'date': date,
+          'note': '${t['note'] ?? ''}',
+          'fromPhoneId': pid,
+          'fromPhoneName': name.isEmpty ? otherName : name,
+          'createdAt': '${t['createdAt'] ?? ''}',
+          'viaCopy': true,
+        };
+      }
+    }
+    return out.values.toList();
+  }
+
+  /// التحويلات اللي لسه مستنية من النسخ اللي اتحفظت عندي قبل كده
+  List<Map<String, dynamic>> pendingCopyTransfers({DateTime? today}) {
+    final out = <Map<String, dynamic>>[];
+    peers.forEach((pid, v) {
+      if (v['data'] is Map) {
+        out.addAll(transfersFromCopy({'phoneId': pid, 'phoneName': v['name'], 'data': v['data']}, today: today));
+      }
+    });
+    return out;
+  }
+
+  /// (A3) «إضافة رصيد» بإيدك من «من التليفون التاني» بنفس المبلغ وفي يوم قريب (±3 أيام) — ولسه مش متربطة
+  Txn? manualMatchFor(Map j) {
+    final amt = (j['amount'] as num?)?.toInt() ?? 0;
+    final date = DateTime.tryParse('${j['date'] ?? ''}');
+    if (amt <= 0 || date == null) return null;
+    Txn? best;
+    var bestDiff = 99;
+    for (final t in txns) {
+      if (t.type != tAdd || t.refId.isNotEmpty || t.amount != amt || !isPhoneSource(t.note)) continue;
+      final dd = (parseIso(t.date).difference(date).inHours / 24).round().abs();
+      if (dd <= 3 && dd < bestDiff) {
+        best = t;
+        bestDiff = dd;
+      }
+    }
+    return best;
+  }
+
+  /// «آه ده هو»: بنربط الإضافة اللي بإيدك بالتحويل (فمايتسجلش مرتين)
+  void linkManualTransfer(Txn t, Map j) {
+    t.refId = '${j['id']}';
+    learnPeer(j['fromPhoneName']);
+  }
+
+  /// تحويلات قلت عليها «تجاهله» (على التليفون ده بس)
+  List<String> trIgnored = [];
+
+  // ---------- (B) الميزانية ----------
+  List<BudgetState> budgetStates(String mk) {
+    final by = combinedSummary(mk).byCategory;
+    final out = <BudgetState>[];
+    budgets.forEach((k, v) {
+      if (v > 0) out.add(BudgetState(k, v, by[k] ?? 0));
+    });
+    out.sort((a, b) => b.pct.compareTo(a.pct));
+    return out;
+  }
+
+  /// البنود اللي عدّت 80% أو 100% لأول مرة الشهر ده (وبتتعلّم إنها اتنبهت)
+  List<BudgetState> budgetCrossings(String mk) {
+    final out = <BudgetState>[];
+    for (final b in budgetStates(mk)) {
+      final k = '$mk|${b.key}';
+      if (b.level > 0 && b.level > (budgetSent[k] ?? 0)) {
+        budgetSent[k] = b.level;
+        out.add(b);
+      }
+    }
+    return out;
+  }
+
+  /// كل البنود اللي ينفع يتعملها ميزانية
+  List<String> budgetKeys() {
+    final s = <String>{};
+    for (final g in kGroups) {
+      for (final c in categories[g] ?? const <String>[]) {
+        s.add('$g • $c');
+      }
+    }
+    for (final b in bills.where((b) => b.ownerId.isEmpty)) {
+      s.add('فواتير • ${b.name}');
+    }
+    s.addAll(budgets.keys);
+    return s.toList();
+  }
+
+  // ---------- (D) المتكرر ----------
+  bool recurringDone(Recurring r, String mk) =>
+      recurDone['${r.id}|$mk'] != null || txns.any((t) => t.refId == r.refFor(mk));
+
+  /// اللي جه يومه الشهر ده ولسه ماوافقتش عليه (ولا قلت «مش الشهر ده»)
+  List<Recurring> recurringDue(DateTime today) {
+    final mk = monthKeyOf(today);
+    final t0 = DateTime(today.year, today.month, today.day);
+    return recurring
+        .where((r) => r.active && !dayIn(mk, r.day).isAfter(t0) && !recurringDone(r, mk))
+        .toList()
+      ..sort((a, b) => a.day.compareTo(b.day));
+  }
+
+  /// عملية جاهزة للمراجعة (مش بتتسجل غير لما تدوس «سجّل»)
+  Txn recurringDraft(Recurring r, DateTime today) => Txn(
+        id: newId('tx'),
+        type: r.type,
+        amount: r.amount,
+        date: isoDate(today),
+        placeId: placeById(r.placeId) != null ? r.placeId : '',
+        group: r.group,
+        category: r.category.isEmpty ? r.name : r.category,
+        personId: r.personId,
+        note: r.note,
+        refId: r.refFor(monthKeyOf(today)),
+      );
+
+  // ---------- (F) التحويش ----------
+  int goalSaved(String goalId) {
+    var s = 0;
+    for (final t in txns) {
+      if (t.refId != goalId) continue;
+      if (t.type == tSave) s += t.amount;
+      if (t.type == tUnsave) s -= t.amount;
+    }
+    return s;
+  }
+
+  Goal? goalById(String id) => goals.where((g) => g.id == id).firstOrNull;
+  Jamiya? jamiyaById(String id) => jamiyas.where((g) => g.id == id).firstOrNull;
+  Debt? debtById(String id) => debts.where((g) => g.id == id).firstOrNull;
+
+  // ---------- (F) الجمعية ----------
+  Txn? jamPayment(String jamId, String mk) =>
+      txns.where((t) => t.type == tJamPay && t.refId == jamId && t.billMonth == mk).firstOrNull;
+  int jamPaidCount(String jamId) => txns.where((t) => t.type == tJamPay && t.refId == jamId).map((t) => t.billMonth).toSet().length;
+  Txn? jamPayout(String jamId) => txns.where((t) => t.type == tJamGet && t.refId == jamId).firstOrNull;
+
+  // ---------- (G) الأقساط والديون عليا ----------
+  int debtPaid(String debtId) =>
+      txns.where((t) => t.type == tExpense && t.billId == debtId).fold(0, (s, t) => s + t.amount);
+  int debtRemaining(Debt x) => max(0, x.total - debtPaid(x.id));
+  int debtMonthsLeft(Debt x) {
+    final r = debtRemaining(x);
+    if (r <= 0) return 0;
+    if (x.installment <= 0) return 1;
+    return (r + x.installment - 1) ~/ x.installment;
+  }
+
+  Txn? debtPayment(String debtId, String mk) =>
+      txns.where((t) => t.type == tExpense && t.billId == debtId && t.billMonth == mk).firstOrNull;
+
+  /// قسط الشهر ده مستحق؟ (شغال + لسه في باقي + الشهر بعد البداية + لسه ماتدفعش)
+  bool debtDueIn(Debt x, String mk) =>
+      x.active && debtRemaining(x) > 0 && monthsBetween(x.startMonth, mk) >= 0 && debtPayment(x.id, mk) == null;
+
+  Txn debtDraft(Debt x, String mk) => Txn(
+        id: newId('tx'),
+        type: tExpense,
+        amount: min(x.installment > 0 ? x.installment : debtRemaining(x), debtRemaining(x)),
+        date: isoDate(DateTime.now()),
+        placeId: '',
+        group: kGroupPersonal,
+        category: kInstCategory,
+        billId: x.id,
+        billMonth: mk,
+        note: x.name,
+      );
+
+  // ---------- (J) فلوس أمانة / فواتير لغيري ----------
+  bool isTrustPerson(String pid) => trustPeople.contains(pid);
+  List<Person> get trustPersons =>
+      [for (final id in trustPeople) if (personById(id) != null) personById(id)!];
+
+  /// اسم من القايمة أو اسم جديد (بيتحفظ كاختيار) ← يبقى من ناس الأمانة
+  Person? addTrustPerson(String name) {
+    final p = findOrAddPerson(name, family: true);
+    if (p == null) return null;
+    if (!trustPeople.contains(p.id)) trustPeople.add(p.id);
+    return p;
+  }
+
+  static int trustDelta(Txn t) {
+    switch (t.type) {
+      case tTrustIn:
+        return t.amount;
+      case tTrustPay:
+      case tTrustBack:
+        return -t.amount;
+    }
+    return 0;
+  }
+
+  /// رصيد أمانة الشخص (كل الأوقات): موجب = معايا من فلوسه • سالب = «ليا عنده»
+  int trustBalance(String pid, {String? upTo, String? excludeTxnId}) {
+    var b = 0;
+    for (final t in txns) {
+      if (t.personId != pid) continue;
+      if (excludeTxnId != null && t.id == excludeTxnId) continue;
+      if (upTo != null && t.date.compareTo(upTo) > 0) continue;
+      b += trustDelta(t);
+    }
+    return b;
+  }
+
+  /// الشهر: اللي اترحّل من قبل + استلمت + دفعت + رجّعت. «ليا عنده» بيترحّل لوحده.
+  TrustMonth trustMonth(String pid, String mk) {
+    final before = isoDate(monthFirst(mk).subtract(const Duration(days: 1)));
+    var rec = 0, paid = 0, back = 0;
+    for (final t in txns) {
+      if (t.personId != pid || !inMonth(t.date, mk)) continue;
+      if (t.type == tTrustIn) rec += t.amount;
+      if (t.type == tTrustPay) paid += t.amount;
+      if (t.type == tTrustBack) back += t.amount;
+    }
+    return TrustMonth(trustBalance(pid, upTo: before), rec, paid, back);
+  }
+
+  /// فلوس جاية من الشخص: الأول بتغطي اللي ليا عنده، والباقي رصيد
+  ({int covers, int rest}) trustInSplit(String pid, int amount, {String? excludeTxnId}) {
+    final owes = max(0, -trustBalance(pid, excludeTxnId: excludeTxnId));
+    final c = min(owes, amount);
+    return (covers: c, rest: amount - c);
+  }
+
+  List<Bill> trustBills(String pid) =>
+      bills.where((b) => b.active && b.ownerId == pid).toList()..sort((a, b) => a.dueDay.compareTo(b.dueDay));
+  List<Bill> trustBillsLeft(String pid, String mk) => trustBills(pid).where((b) => billPayment(b.id, mk) == null).toList();
+  List<Txn> trustTxns(String pid, String mk) =>
+      monthTxns(mk).where((t) => t.personId == pid && trustDelta(t) != 0).toList();
+
+  /// شهر خلص وفاضل معايا من فلوسه ولسه ماقررتش (ترحّله ولا ترجّعه)
+  bool trustNeedsEndChoice(String pid, String mk, DateTime today) =>
+      monthsBetween(mk, monthKeyOf(today)) > 0 && trustMonth(pid, mk).remaining > 0 && trustEnd['$pid|$mk'] == null;
+
+  // ---------- (C) التنبيهات ----------
+  /// كل التنبيهات اللي المفروض تتجدول (يوم قبل الساعة 8 بالليل + يوم الاستحقاق الساعة 10 الصبح)
+  List<ReminderItem> reminderPlan(DateTime now) {
+    final out = <ReminderItem>[];
+    final t0 = DateTime(now.year, now.month, now.day);
+    void add(String key, DateTime due, String what) {
+      final before = DateTime(due.year, due.month, due.day - 1, 20);
+      final on = DateTime(due.year, due.month, due.day, 10);
+      if (before.isAfter(now)) out.add(ReminderItem(stableId('$key|b'), before, 'بكرة: $what', 'A2R Money — متنساش'));
+      if (on.isAfter(now)) out.add(ReminderItem(stableId('$key|o'), on, 'النهارده: $what', 'A2R Money — متنساش'));
+    }
+
+    final cur = monthKeyOf(now);
+    for (final mk in [cur, addMonths(cur, 1)]) {
+      for (final b in bills.where((b) => b.active)) {
+        if (billPayment(b.id, mk) != null) continue;
+        final due = b.dueIn(mk);
+        if (due.isBefore(t0)) continue;
+        final who = b.ownerId.isEmpty ? '' : ' (${personName(b.ownerId)})';
+        add('bill|${b.id}|$mk', due, 'فاتورة ${b.name}$who${b.usual > 0 ? ' ${egp(b.usual)}' : ''}');
+      }
+      for (final x in debts) {
+        if (!debtDueIn(x, mk)) continue;
+        final due = dayIn(mk, x.dueDay);
+        if (due.isBefore(t0)) continue;
+        add('debt|${x.id}|$mk', due, 'قسط ${x.name}${x.installment > 0 ? ' ${egp(x.installment)}' : ''}');
+      }
+      for (final x in jamiyas) {
+        if (!x.active || !x.covers(mk) || jamPayment(x.id, mk) != null) continue;
+        final due = dayIn(mk, x.payDay);
+        if (due.isBefore(t0)) continue;
+        add('jam|${x.id}|$mk', due, 'قسط جمعية ${x.name} ${egp(x.installment)}');
+      }
+      for (final r in recurring.where((r) => r.active)) {
+        if (recurringDone(r, mk)) continue;
+        final due = dayIn(mk, r.day);
+        final on = DateTime(due.year, due.month, due.day, 10);
+        if (on.isAfter(now)) {
+          out.add(ReminderItem(stableId('rec|${r.id}|$mk'), on, 'مستني موافقتك: ${r.name}', 'افتح A2R Money ووافق عشان يتسجل'));
+        }
+      }
+    }
+    out.sort((a, b) => a.when.compareTo(b.when));
+    return out.take(60).toList();
   }
 
   // ---------- الملخص ----------
@@ -1531,8 +2166,9 @@ class MoneyData {
         'createdAt': t.createdAt,
       };
 
+  /// v9: كمان «إضافة رصيد» بإيدك اللي اتربطت بالتحويل («ده نفس اللي سجلته بإيدك؟» ← آه)
   bool hasReceivedTransfer(String transferId) =>
-      transferId.isNotEmpty && txns.any((t) => t.type == tFromPhone && t.refId == transferId);
+      transferId.isNotEmpty && txns.any((t) => (t.type == tFromPhone || t.type == tAdd) && t.refId == transferId);
 
   /// استلام ملف تحويل: بيعمل «استلام» في المكان المختار. نفس الملف مرتين = مرفوض. (الاتجاهين)
   TransferResult importTransferJson(dynamic raw, String placeId) {
@@ -1915,6 +2551,16 @@ class MoneyData {
     newestLists.forEach((pid, j) {
       if (mergeListsJson(j, apply: false, addPlaces: false).total > 0) lists.add(j);
     });
+    // v9: التحويلات اللي جوه النسخ العادية (حتى لو الملف الصغير ماوصلش) — نفس الرقم = مرة واحدة بس
+    for (final j in [...newestCopy.values, ...newestMonth.values]) {
+      for (final x in transfersFromCopy(j)) {
+        transfers.putIfAbsent('${x['id']}', () => x);
+      }
+    }
+    for (final x in pendingCopyTransfers()) {
+      transfers.putIfAbsent('${x['id']}', () => x);
+    }
+    transfers.removeWhere((id, _) => trIgnored.contains(id));
     final tr = transfers.values.toList()..sort((a, b) => '${a['date']}'.compareTo('${b['date']}'));
     return SyncPlan(copies: copies, months: months, lists: lists, transfers: tr);
   }
@@ -1931,7 +2577,7 @@ class MoneyData {
       'phoneName': badgeName,
       'month': mk,
       'exportedAt': DateTime.now().toIso8601String(),
-      'txns': ts.map((e) => e.toJson()).toList(),
+      'txns': ts.map((e) => e.toJson()..remove('photo')).toList(),
       'placeNames': {for (final p in places) p.id: p.name},
       'personNames': {for (final p in people) p.id: p.name},
       'billNames': {for (final b in bills) b.id: b.name},
@@ -2179,6 +2825,10 @@ List<int>? buildMonthExcel(MoneyData d, String mk) {
     ['سلف رجعت', pounds(all.advancesBack)],
     ['اتحول لتليفون تاني (مش صرف)', pounds(own.toPhone)],
     ['اتاستلم من تليفون تاني (مش صرف)', pounds(all.fromPhone)],
+    ['فلوس أمانة اتاستلمت (مش دخل) — التليفون ده', pounds(own.trustIn)],
+    ['فواتير اتدفعت من أمانات (مش صرف) — التليفون ده', pounds(own.trustPay)],
+    ['اتحوّش (مش صرف)', pounds(own.saved - own.unsaved)],
+    ['أقساط جمعيات (مش صرف)', pounds(own.jamPaid)],
     ['', ''],
     ['حسب التليفون', ''],
     [ownName, pounds(own.totalSpend)],
@@ -2237,6 +2887,37 @@ List<int>? buildMonthExcel(MoneyData d, String mk) {
     for (final m in d.importedFor(mk))
       for (final e in m.endBalances.entries) [m.phoneName, e.key, pounds(e.value)],
   ]);
+  // v9: سكشن لكل شخص من الأمانات
+  if (d.trustPersons.isNotEmpty) {
+    final tr = <List<Object?>>[];
+    for (final p in d.trustPersons) {
+      final tm = d.trustMonth(p.id, mk);
+      tr.addAll([
+        ['أمانة ${p.name} — ${monthLabel(mk)}', '', '', ''],
+        [tm.opening >= 0 ? 'مترحّل من اللي فات' : 'ليا عنده من اللي فات', pounds(tm.opening.abs()), '', ''],
+        ['استلمت منه', pounds(tm.received), '', ''],
+        ['دفعتله', pounds(tm.paid), '', ''],
+        ['رجّعتله', pounds(tm.returned), '', ''],
+        [tm.owesMe > 0 ? 'ليا عنده' : 'الباقي معايا', pounds(tm.owesMe > 0 ? tm.owesMe : tm.remaining), '', ''],
+        ['التاريخ', 'العملية', 'المبلغ (جنيه)', 'المكان'],
+        for (final t in d.trustTxns(p.id, mk).reversed)
+          [t.date, t.type == tTrustPay ? 'فاتورة ${t.category}' : (kTypeLabels[t.type] ?? t.type), pounds(t.amount), d.placeName(t.placeId)],
+        for (final b in d.trustBillsLeft(p.id, mk)) [isoDate(b.dueIn(mk)), 'لسه: ${b.name}', pounds(b.usual), ''],
+        ['', '', '', ''],
+      ]);
+    }
+    rows('الأمانات', tr);
+  }
+  if (d.debts.isNotEmpty || d.jamiyas.isNotEmpty || d.goals.isNotEmpty || d.budgets.isNotEmpty) {
+    rows('الخطط', [
+      ['البند', 'تفاصيل', 'المبلغ (جنيه)'],
+      for (final x in d.debts) ['قسط: ${x.name}', 'فاضل ${d.debtMonthsLeft(x)} شهر • القسط ${money(x.installment)}', pounds(d.debtRemaining(x))],
+      for (final x in d.jamiyas)
+        ['جمعية: ${x.name}', 'دفعت ${d.jamPaidCount(x.id)} من ${x.members} • دوري ${monthLabel(x.turnMonth)}', pounds(x.payout)],
+      for (final g in d.goals) ['تحويش: ${g.name}', g.target > 0 ? 'الهدف ${money(g.target)}' : '', pounds(d.goalSaved(g.id))],
+      for (final b in d.budgetStates(mk)) ['ميزانية: ${b.key}', 'اتصرف ${money(b.spent)} (${b.pct}%)', pounds(b.limit)],
+    ]);
+  }
   if (def != 'الملخص') ex.delete(def);
   ex.setDefaultSheet('الملخص');
   final bytes = ex.save();
@@ -2904,6 +3585,137 @@ Future<File?> writeSafetyBackup(MoneyData d) async {
   }
 }
 
+// ==================== v9: التنبيهات (فواتير/أقساط/جمعية/متكرر/ميزانية) ====================
+// كلها على الموبايل نفسه — مفيش إنترنت ولا سيرفر. مش بالمعاد بالظبط (Android ممكن يأخرها شوية لتوفير البطارية).
+class Notifier {
+  static final FlutterLocalNotificationsPlugin _p = FlutterLocalNotificationsPlugin();
+  static bool _ready = false;
+  static Timer? _debounce;
+
+  static const _details = NotificationDetails(
+    android: AndroidNotificationDetails('a2r_money_due', 'مواعيد الدفع',
+        channelDescription: 'فواتير وأقساط وجمعيات ومتكرر', importance: Importance.high, priority: Priority.high),
+  );
+
+  static Future<bool> init() async {
+    if (_ready) return true;
+    if (!Platform.isAndroid) return false;
+    try {
+      tzdata.initializeTimeZones();
+      await _p.initialize(settings: const InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher')));
+      _ready = true;
+    } catch (_) {
+      _ready = false;
+    }
+    return _ready;
+  }
+
+  /// بتطلب الإذن (Android 13+ بس) — بتتنده لما تشغّل التنبيهات بنفسك
+  static Future<bool> requestPermission() async {
+    if (!await init()) return false;
+    try {
+      final a = _p.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      final ok = await a?.requestNotificationsPermission();
+      return ok ?? true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// بنمسح القديم ونجدول من جديد (بعد أي حفظ — بتأخير ثانيتين)
+  static void scheduleSoon(MoneyData d) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(seconds: 2), () => reschedule(d));
+  }
+
+  static Future<void> reschedule(MoneyData d) async {
+    if (!await init()) return;
+    try {
+      await _p.cancelAllPendingNotifications();
+      if (!d.remindersOn) return;
+      for (final r in d.reminderPlan(DateTime.now())) {
+        await _p.zonedSchedule(
+          id: r.id,
+          scheduledDate: tz.TZDateTime.from(r.when, tz.UTC),
+          notificationDetails: _details,
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          title: r.title,
+          body: r.body,
+        );
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> showNow(String key, String title, String body) async {
+    if (!await init()) return;
+    try {
+      await _p.show(id: stableId(key), title: title, body: body, notificationDetails: _details);
+    } catch (_) {}
+  }
+}
+
+// ==================== v9: صورة الإيصال ====================
+// بتتحفظ نسخة مضغوطة في فولدر «A2R Money/Photos» على التليفون ده بس — مش بتتبعت في النسخة.
+Future<Directory> photosDir() async {
+  Directory base;
+  try {
+    base = await getAppFolder(requestPermissions: false);
+  } catch (_) {
+    base = await getApplicationDocumentsDirectory();
+  }
+  final d = Directory('${base.path}/Photos');
+  if (!await d.exists()) await d.create(recursive: true);
+  return d;
+}
+
+Future<File?> photoFileOf(String name) async {
+  if (name.isEmpty) return null;
+  try {
+    final f = File('${(await photosDir()).path}/$name');
+    return await f.exists() ? f : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// كاميرا أو معرض ← نسخة مضغوطة (1600 بكسل، جودة 70) باسم العملية
+Future<String?> pickReceiptPhoto(ImageSource src, String txnId) async {
+  final x = await ImagePicker().pickImage(source: src, maxWidth: 1600, maxHeight: 1600, imageQuality: 70);
+  if (x == null) return null;
+  final name = '${txnId}_${DateTime.now().millisecondsSinceEpoch}.jpg';
+  final dir = await photosDir();
+  await File(x.path).copy('${dir.path}/$name');
+  return name;
+}
+
+class ReceiptPhoto extends StatelessWidget {
+  final String name;
+  final double height;
+  const ReceiptPhoto({super.key, required this.name, this.height = 160});
+  @override
+  Widget build(BuildContext context) => FutureBuilder<File?>(
+        future: photoFileOf(name),
+        builder: (c, s) {
+          final f = s.data;
+          if (f == null) {
+            return Text(s.connectionState == ConnectionState.done ? 'الصورة مش موجودة على التليفون ده' : '…',
+                style: const TextStyle(color: C.muted, fontSize: 12));
+          }
+          return InkWell(
+            onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => Scaffold(
+                        appBar: AppBar(title: const Text('صورة الإيصال')),
+                        body: Center(child: InteractiveViewer(maxScale: 6, child: Image.file(f)))))),
+            child: ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Image.file(f, height: height, fit: BoxFit.cover, width: double.infinity)),
+          );
+        },
+      );
+}
+
 class Store {
   static Future<MoneyData?> load() async {
     final sp = await SharedPreferences.getInstance();
@@ -2994,6 +3806,18 @@ IconData typeIcon(String t) {
       return Icons.send_to_mobile_rounded;
     case tFromPhone:
       return Icons.install_mobile_rounded;
+    case tTrustIn:
+      return Icons.volunteer_activism_rounded;
+    case tTrustPay:
+      return Icons.receipt_rounded;
+    case tTrustBack:
+      return Icons.reply_rounded;
+    case tSave:
+    case tUnsave:
+      return Icons.savings_rounded;
+    case tJamPay:
+    case tJamGet:
+      return Icons.groups_rounded;
   }
   return Icons.circle;
 }
@@ -3003,10 +3827,18 @@ Color typeColor(String t) {
     case tAdd:
     case tRepay:
     case tFromPhone:
+    case tUnsave:
+    case tJamGet:
       return C.emerald;
     case tTransfer:
     case tToPhone:
+    case tSave:
+    case tJamPay:
       return C.blue;
+    case tTrustIn:
+    case tTrustPay:
+    case tTrustBack:
+      return C.mine;
     case tAdvance:
       return C.violet;
     case tBill:
@@ -3821,8 +4653,22 @@ class TxnTile extends StatelessWidget {
         return 'اتحول لـ ${data.otherName}';
       case tFromPhone:
         return 'استلام من ${data.otherName}';
+      case tTrustIn:
+        return 'أمانة من ${data.personName(t.personId)}';
+      case tTrustPay:
+        return '${t.category.isEmpty ? 'دفع' : 'فاتورة ${t.category}'} • على ${data.personName(t.personId)}';
+      case tTrustBack:
+        return 'رجّعت باقي أمانة ${data.personName(t.personId)}';
+      case tSave:
+        return 'تحويش • ${data.goalById(t.refId)?.name ?? ''}';
+      case tUnsave:
+        return 'سحب من تحويش ${data.goalById(t.refId)?.name ?? ''}';
+      case tJamPay:
+        return 'قسط جمعية ${data.jamiyaById(t.refId)?.name ?? ''}';
+      case tJamGet:
+        return 'قبضت جمعية ${data.jamiyaById(t.refId)?.name ?? ''}';
     }
-    return t.type;
+    return kTypeLabels[t.type] ?? t.type;
   }
 
   @override
@@ -3837,7 +4683,7 @@ class TxnTile extends StatelessWidget {
       if ((t.type == tExpense || t.type == tWithdraw) && t.group.isNotEmpty) t.group,
       if ((t.type == tExpense || t.type == tWithdraw || t.type == tBill) && t.personId.isNotEmpty) data.personName(t.personId),
     ];
-    final inc = t.type == tAdd || t.type == tRepay || t.type == tFromPhone;
+    final inc = t.type == tAdd || t.type == tRepay || t.type == tFromPhone || t.type == tTrustIn || t.type == tUnsave || t.type == tJamGet;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
@@ -3886,6 +4732,14 @@ class TxnTile extends StatelessWidget {
                     ),
                   if (t.note.isNotEmpty) Text(t.note, style: const TextStyle(fontSize: 12, color: C.text), maxLines: 4, overflow: TextOverflow.ellipsis),
                   if (t.byOther) Padding(padding: const EdgeInsets.only(top: 4), child: AuthorChip(t: t)),
+                  if (t.photo.isNotEmpty)
+                    const Padding(
+                        padding: EdgeInsets.only(top: 2),
+                        child: Row(children: [
+                          Icon(Icons.photo_rounded, size: 14, color: C.gold),
+                          SizedBox(width: 4),
+                          Text('فيه صورة إيصال', style: TextStyle(fontSize: 11.5, color: C.gold)),
+                        ])),
                 ]),
               ),
               const SizedBox(width: 8),
@@ -3962,7 +4816,7 @@ const Map<String, int> _vThousands = {
   'تمنتلاف': 8000, 'تسعتلاف': 9000, 'عشرتلاف': 10000,
 };
 const Set<String> _vThousandWord = {'الف', 'الاف', 'تلاف', 'آلاف'};
-const Set<String> _vCurrency = {'جنيه', 'جنيهات', 'جنيها', 'الجنيه', 'ج', 'جم', 'جنية', 'pound', 'pounds', 'egp', 'le'};
+const Set<String> _vCurrency = {'جنيه', 'جنيهات', 'جنيها', 'الجنيه', 'ج', 'جم', 'جنية', 'جني', 'جنى', 'الجني', 'pound', 'pounds', 'egp', 'le'};
 const Set<String> _vQtyUnits = {
   'كيلو', 'كيلوه', 'كيلوين', 'كيلوات', 'جرام', 'جرامات', 'لتر', 'لترات', 'علبه', 'علب', 'كرتونه', 'كراتين',
   'باكو', 'باكوات', 'رغيف', 'ارغفه', 'زجاجه', 'ازازه', 'ازايز', 'حته', 'حتت', 'كيس', 'اكياس', 'طبق', 'اطباق',
@@ -4049,6 +4903,12 @@ _VNum? _vNumberAt(List<String> n, int i) {
   while (j < n.length) {
     var t = n[j];
     var w = t;
+    // v8: «وتلاتين جنيه جبنة» / «وبخمسة وستين» — الواو اللي بتوصل صنف بالتاني
+    if (j == i && !_vIsDigits(t) && t.length > 2 && t.startsWith('و') &&
+        (_vIsNumWord(t.substring(1)) || (t.startsWith('وب') && _vIsNumWord(t.substring(2))))) {
+      t = t.substring(1);
+      w = t;
+    }
     if (j == i && !_vIsDigits(t) && t.startsWith('ب') && _vIsNumWord(t.substring(1))) {
       w = t.substring(1);
       bPre = true;
@@ -4368,11 +5228,12 @@ VoiceExpense parseVoiceExpense(
   }
 
   // ٨) الأصناف
-  final segs = <({List<String> words, int end})>[];
+  final segs = <({List<String> words, int start, int end})>[];
   var curSeg = <String>[];
+  var curStart = -1;
   var curEnd = -1;
   void close() {
-    if (curSeg.isNotEmpty) segs.add((words: List.of(curSeg), end: curEnd));
+    if (curSeg.isNotEmpty) segs.add((words: List.of(curSeg), start: curStart, end: curEnd));
     curSeg = [];
   }
 
@@ -4397,6 +5258,7 @@ VoiceExpense parseVoiceExpense(
       d = d.substring(1);
       if (_vSkip.contains(t) || _vClose.contains(t)) continue;
     }
+    if (curSeg.isEmpty) curStart = k;
     curSeg.add(d);
     curEnd = k;
   }
@@ -4405,6 +5267,7 @@ VoiceExpense parseVoiceExpense(
   for (var s = 0; s < spans.length; s++) {
     final sp = spans[s];
     if (sp.$2 || !sp.$3) continue;
+    if (n[sp.$1.start].startsWith('و')) continue; // v8: «وبخمسة …» = بداية صنف جديد، مش تمن اللي قبله
     for (var g = segs.length - 1; g >= 0; g--) {
       if (segs[g].end < sp.$1.start) {
         // مفيش حاجة بينهم غير «بـ»
@@ -4413,6 +5276,32 @@ VoiceExpense parseVoiceExpense(
           if (!(n[k] == 'ب' || n[k] == 'بحوالي' || _vSkip.contains(n[k]))) ok = false;
         }
         if (ok && !spanBySeg.containsKey(g)) spanBySeg[g] = s;
+        break;
+      }
+    }
+  }
+  // v8: المبلغ قبل الصنف: «20 جنيه عيش و 20 جنيه جبنة» / «بعشرين جنيه عيش» / «ب 20 عيش»
+  // (بس لو المبلغ معاه «جنيه» أو «بـ» — «20 عيش» من غيرهم ممكن تبقى عدد). المبالغ اللي
+  // اتربطت بصنف قبلها (فوق) بتفضل زي ما هي؛ هنا بنربط الباقي بالصنف اللي بعده على طول.
+  final usedSpan = spanBySeg.values.toSet();
+  for (var s = 0; s < spans.length; s++) {
+    final sp = spans[s];
+    if (sp.$2 || usedSpan.contains(s)) continue;
+    var withCur = false;
+    for (var k = sp.$1.start; k < sp.$1.end; k++) {
+      if (_vCurrency.contains(n[k])) withCur = true;
+    }
+    if (!withCur && !sp.$3) continue;
+    for (var g = 0; g < segs.length; g++) {
+      if (segs[g].start >= sp.$1.end) {
+        var ok = true;
+        for (var k = sp.$1.end; k < segs[g].start; k++) {
+          if (!_vSkip.contains(n[k])) ok = false;
+        }
+        if (ok && !spanBySeg.containsKey(g)) {
+          spanBySeg[g] = s;
+          usedSpan.add(s);
+        }
         break;
       }
     }
@@ -4777,6 +5666,12 @@ class TxnFormScreen extends StatefulWidget {
   final String? presetPersonId;
   /// v6: بسجّل المصروف ده لتليفون تاني (من أماكنه)
   final String? forName;
+  /// v9: عملية جاهزة للمراجعة (متكرر/قسط/جمعية/تحويش/أمانة) — مش بتتسجل غير بـ «سجّل»
+  final Txn? prefill;
+  /// v9: سطر توضيح فوق (مثلاً «قسط جمعية الشغل • مارس»)
+  final String? contextLine;
+  /// v9: من اختصار «🎤 قول» — يفتح السماع على طول
+  final bool autoVoice;
   const TxnFormScreen({
     super.key,
     required this.data,
@@ -4786,6 +5681,9 @@ class TxnFormScreen extends StatefulWidget {
     this.billMonth,
     this.presetPersonId,
     this.forName,
+    this.prefill,
+    this.contextLine,
+    this.autoVoice = false,
   });
   @override
   State<TxnFormScreen> createState() => _TxnFormScreenState();
@@ -4819,6 +5717,15 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
   String? voiceText;
   List<String> voiceFilled = [], voiceMissing = [];
   final Set<TextEditingController> voiceRowCtls = {};
+  // v9
+  String trustPid = ''; // الفاتورة من حساب مين ('' = فلوسي)
+  String photo = '';
+  late final String txnId;
+  Txn? get base => widget.existing ?? widget.prefill;
+  bool get isBillType => type == tBill || type == tTrustPay;
+  /// فاتورة مربوطة (ينفع تبقى من فلوسي أو من أمانة حد)
+  bool get canBeMine => widget.bill != null || (base?.billId ?? '').isNotEmpty || widget.type == tBill;
+  bool get isTrustType => type == tTrustIn || type == tTrustPay || type == tTrustBack;
 
   void addItemRow([String name = '', String amount = '']) {
     itemRows.add((name: TextEditingController(text: name), amount: TextEditingController(text: amount)));
@@ -4841,8 +5748,12 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
   void initState() {
     super.initState();
     type = widget.type;
-    final e = widget.existing;
+    final e = widget.existing ?? widget.prefill;
+    txnId = e?.id ?? newId('tx');
+    if (widget.prefill != null && widget.existing == null) type = widget.prefill!.type;
     if (e != null) {
+      photo = e.photo;
+      if (e.type == tTrustPay || e.type == tTrustIn || e.type == tTrustBack) trustPid = e.personId;
       amountCtl.text = money(e.amount).replaceAll(',', '');
       noteCtl.text = e.note;
       placeId = d.placeById(e.placeId) != null ? e.placeId : null;
@@ -4855,6 +5766,12 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       for (final it in e.items) {
         addItemRow(it.name, it.amount == null ? '' : money(it.amount!).replaceAll(',', ''));
       }
+      if (e.amount <= 0) amountCtl.text = '';
+      if (widget.existing == null && placeId == null) {
+        final lp = d.placeById(isOut(type) ? d.lastPlaceId : d.lastInPlaceId);
+        placeId = (lp != null && !lp.archived) ? lp.id : null;
+      }
+      if (type == tTrustPay && widget.bill == null) catCtl.text = e.category;
     } else {
       date = DateTime.now();
       // آخر مكان اتستخدم بيتختار لوحده — بس بيبان واضح وتقدر تغيره
@@ -4868,7 +5785,15 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
         group = kGroupHome;
         category = b.name;
         if (b.usual > 0) amountCtl.text = money(b.usual).replaceAll(',', '');
+        // v9: فاتورة شخص ← من أمانته على طول (وتقدر تغيّر)
+        if (d.isTrustPerson(b.ownerId)) trustPid = b.ownerId;
       }
+      if (isTrustType && d.isTrustPerson(personId)) trustPid = personId;
+    }
+    if (widget.autoVoice && type == tExpense) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) openVoice();
+      });
     }
   }
 
@@ -4889,6 +5814,19 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
         return 'الفلوس دخلت فين؟';
       case tToPhone:
         return 'هتتحول من أنهي مكان؟';
+      case tTrustIn:
+        return 'فلوس الأمانة دخلت فين؟';
+      case tUnsave:
+      case tJamGet:
+        return 'الفلوس دخلت فين؟';
+      case tTrustPay:
+      case tBill:
+      case tJamPay:
+        return 'دفعت من أنهي مكان؟';
+      case tSave:
+        return 'هتحوّش من أنهي مكان؟';
+      case tTrustBack:
+        return 'رجّعتها من أنهي مكان؟';
       case tTransfer:
         return 'من مكان';
       default:
@@ -4919,6 +5857,13 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
 
   Future<void> save() async {
     final amt = parseMoney(amountCtl.text);
+    // v9: الفاتورة من فلوسي ولا من أمانة حد
+    if (isBillType && canBeMine) type = trustPid.isEmpty ? tBill : tTrustPay;
+    if (type == tTrustIn || type == tTrustBack) personId = trustPid;
+    if (type == tTrustPay) {
+      personId = trustPid;
+      if (widget.bill == null && (widget.existing?.billId ?? widget.prefill?.billId ?? '').isEmpty) category = cleanLabel(catCtl.text);
+    }
     if (usesCategory && typingCat) category = cleanLabel(catCtl.text);
     setState(() {
       amountErr = (amt == null || amt <= 0) ? 'اكتب المبلغ' : null;
@@ -4932,27 +5877,30 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       catErr = (type == tExpense && category.isEmpty) || (type == tWithdraw && withdrawOnItem && category.isEmpty)
           ? (typingCat ? 'اكتب اسم البند الجديد أو اختار من اللي فوق' : 'اختار البند')
           : null;
-      personErr = (type == tAdvance || type == tRepay) && personId.isEmpty ? 'اختار الشخص' : null;
+      personErr = (type == tAdvance || type == tRepay || isTrustType) && personId.isEmpty ? 'اختار الشخص' : null;
     });
     final items = itemsAllowed ? readItems() : <TxnItem>[];
     setState(() => itemsErr = items == null ? 'في صنف ناقص اسمه أو مبلغه مكتوب غلط' : null);
     if ([amountErr, placeErr, toErr, groupErr, catErr, personErr, itemsErr].any((e) => e != null)) return;
     final t = Txn(
-      id: widget.existing?.id ?? newId('tx'),
+      id: txnId,
       type: type,
       amount: amt!,
       date: isoDate(date),
       placeId: placeId!,
       toPlaceId: type == tTransfer ? toPlaceId! : '',
       group: type == tExpense || type == tBill || (type == tWithdraw && withdrawOnItem) ? group : '',
-      category: type == tExpense || type == tBill || (type == tWithdraw && withdrawOnItem) ? category : '',
-      personId: (type == tExpense || type == tAdvance || type == tRepay || type == tWithdraw || type == tBill)
+      category: type == tExpense || type == tBill || type == tTrustPay || (type == tWithdraw && withdrawOnItem)
+          ? category
+          : (base?.category ?? ''),
+      personId: (type == tExpense || type == tAdvance || type == tRepay || type == tWithdraw || type == tBill || isTrustType)
           ? personId
           : '',
-      billId: widget.bill?.id ?? widget.existing?.billId ?? '',
-      billMonth: widget.billMonth ?? widget.existing?.billMonth ?? '',
+      billId: widget.bill?.id ?? base?.billId ?? '',
+      billMonth: widget.billMonth ?? base?.billMonth ?? '',
       note: noteCtl.text.trim(),
-      refId: widget.existing?.refId ?? '',
+      refId: base?.refId ?? '',
+      photo: photo,
       createdAt: widget.existing?.createdAt,
       items: items,
       authorId: widget.existing?.authorId ?? '',
@@ -4990,6 +5938,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
     }
     if (t.note.isNotEmpty && t.type == tAdd) d.addSource(t.note);
     if (t.note.isNotEmpty && t.type == tWithdraw) d.addReason(t.note);
+    if (t.type == tTrustPay && t.category.isNotEmpty) t.category = d.addBillName(t.category);
     d.learnItems(t);
     Navigator.pop(context, TxnFormResult(saved: t));
   }
@@ -5197,6 +6146,131 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
   }
 
   /// اقتراحات (مصدر الفلوس / سبب السحب) اللي اتكتبت قبل كده
+  // ---------- v9: الأمانة (فلوس مين) ----------
+  Future<void> pickTrust({bool allowMine = false}) async {
+    final r = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text(allowMine ? 'الفاتورة دي من فلوس مين؟' : 'من مين؟', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 10),
+            Flexible(
+              child: ListView(shrinkWrap: true, children: [
+                if (allowMine)
+                  ListTile(
+                      leading: const Icon(Icons.account_balance_wallet_rounded, color: C.gold),
+                      title: const Text('فلوسي انا', style: TextStyle(fontWeight: FontWeight.w700)),
+                      onTap: () => Navigator.pop(c, '')),
+                for (final p in d.trustPersons)
+                  ListTile(
+                    leading: const Icon(Icons.volunteer_activism_rounded, color: C.emerald),
+                    title: Text(p.name, style: const TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: Text(trustBalText(d.trustBalance(p.id)), style: const TextStyle(color: C.muted, fontSize: 12)),
+                    onTap: () => Navigator.pop(c, p.id),
+                  ),
+                for (final p in d.people.where((p) => !d.isTrustPerson(p.id)))
+                  ListTile(
+                    leading: const Icon(Icons.person_outline_rounded, color: C.muted),
+                    title: Text(p.name),
+                    subtitle: const Text('من قايمة الناس', style: TextStyle(color: C.muted, fontSize: 12)),
+                    onTap: () => Navigator.pop(c, p.id),
+                  ),
+                ListTile(
+                  leading: const Icon(Icons.person_add_alt_1_rounded, color: C.gold),
+                  title: const Text('اكتب اسم جديد', style: TextStyle(color: C.gold, fontWeight: FontWeight.w700)),
+                  onTap: () => Navigator.pop(c, '__new__'),
+                ),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+    if (r == null || !mounted) return;
+    if (r == '__new__') {
+      final n = await askText(context, 'اسم الشخص اللي بيدّيك الفلوس', hint: 'هيتحفظ ويطلعلك في الاختيارات المرة الجاية');
+      if (n == null) return;
+      final p = d.addTrustPerson(n);
+      if (p != null) setState(() => trustPid = p.id);
+      return;
+    }
+    if (r.isNotEmpty && !d.trustPeople.contains(r)) d.trustPeople.add(r);
+    setState(() {
+      trustPid = r;
+      personErr = null;
+    });
+  }
+
+  Widget trustSection() {
+    final amt = parseMoney(amountCtl.text) ?? 0;
+    String info = '';
+    if (trustPid.isNotEmpty) {
+      final bal = d.trustBalance(trustPid, excludeTxnId: widget.existing?.id);
+      if (type == tTrustIn) {
+        info = bal < 0
+            ? 'ليك عنده ${egp(-bal)} — الفلوس دي بتغطيها الأول${amt > 0 ? '، والباقي ${egp(max(0, amt + bal))} رصيد' : ''}'
+            : 'رصيده معاك دلوقتي ${egp(bal)}';
+      } else {
+        final after = bal - amt;
+        info = '${trustBalText(bal)}${amt > 0 ? (after < 0 ? ' • بعد الدفع: ليك عنده ${egp(-after)} (بتتسجل كاملة عادي)' : ' • بعد الدفع: ${egp(after)}') : ''}';
+      }
+    }
+    final mineOk = isBillType && canBeMine;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      SectionTitle(mineOk ? 'الفاتورة دي من فلوس مين؟' : (type == tTrustIn ? 'استلمت من مين؟' : 'فلوس مين؟')),
+      OutlinedButton.icon(
+        style: OutlinedButton.styleFrom(side: BorderSide(color: personErr != null && trustPid.isEmpty ? C.red : C.line)),
+        onPressed: () => pickTrust(allowMine: mineOk),
+        icon: Icon(trustPid.isEmpty ? Icons.account_balance_wallet_rounded : Icons.volunteer_activism_rounded),
+        label: Text(trustPid.isEmpty ? (mineOk ? 'فلوسي انا' : 'اختار الشخص') : 'أمانة ${d.personName(trustPid)}'),
+      ),
+      if (info.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 4), child: Text(info, style: const TextStyle(color: C.emerald, fontSize: 12.5))),
+      if (trustPid.isNotEmpty && type != tTrustIn)
+        const Text('مش بتتحسب من صرفك ولا في الميزانية والرسوم — بتتخصم من فلوسه هو.', style: TextStyle(color: C.muted, fontSize: 11.5)),
+      if (personErr != null && trustPid.isEmpty) Text(personErr!, style: const TextStyle(color: C.red, fontSize: 12)),
+    ]);
+  }
+
+  // ---------- v9: صورة الإيصال ----------
+  Future<void> addPhoto(ImageSource src) async {
+    try {
+      final n = await pickReceiptPhoto(src, txnId);
+      if (n != null && mounted) setState(() => photo = n);
+    } catch (e) {
+      if (mounted) toast(context, 'الصورة مااتحفظتش: $e', bad: true);
+    }
+  }
+
+  Widget photoSection() => Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (photo.isNotEmpty) ...[
+            ReceiptPhoto(name: photo),
+            TextButton.icon(
+                onPressed: () => setState(() => photo = ''),
+                icon: const Icon(Icons.close_rounded, color: C.red),
+                label: const Text('شيل الصورة', style: TextStyle(color: C.red))),
+          ] else
+            Row(children: [
+              Expanded(
+                  child: OutlinedButton.icon(
+                      onPressed: () => addPhoto(ImageSource.camera),
+                      icon: const Icon(Icons.photo_camera_rounded),
+                      label: const Text('صوّر الإيصال'))),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: OutlinedButton.icon(
+                      onPressed: () => addPhoto(ImageSource.gallery),
+                      icon: const Icon(Icons.photo_library_rounded),
+                      label: const Text('من المعرض'))),
+            ]),
+          const Text('الصورة بتفضل على التليفون ده بس (مش بتتبعت في النسخة)', style: TextStyle(color: C.muted, fontSize: 11)),
+        ]),
+      );
+
   Widget noteSuggestions(List<String> items) {
     if (items.isEmpty) return const SizedBox.shrink();
     return Padding(
@@ -5403,9 +6477,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9٠-٩۰-۹.,٫،]'))],
               style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900),
-              onChanged: (_) {
-                if (itemRows.isNotEmpty) setState(() {});
-              },
+              onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
                 hintText: '0',
                 suffixText: 'جنيه',
@@ -5419,6 +6491,19 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
           ]),
         ),
         if (type == tExpense) voiceBar(),
+        if (widget.contextLine != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                  color: C.gold.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: C.gold.withValues(alpha: 0.45))),
+              child: Text(widget.contextLine!, style: const TextStyle(fontWeight: FontWeight.w700)),
+            ),
+          ),
+        if (isBillType || isTrustType) trustSection(),
         const SizedBox(height: 16),
         PlaceField(
           data: d,
@@ -5480,7 +6565,16 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
           categoryPicker(cats),
           if (catErr != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(catErr!, style: const TextStyle(color: C.red, fontSize: 12))),
         ],
-        if (type == tExpense || type == tBill || type == tWithdraw) ...[
+        if (type == tTrustPay && widget.bill == null && (base?.billId ?? '').isEmpty) ...[
+          const SectionTitle('دفعت إيه؟ (اسم الفاتورة)'),
+          Wrap(spacing: 6, runSpacing: 6, children: [
+            for (final x in d.billNames.take(14))
+              ActionChip(label: Text(x), onPressed: () => setState(() => catCtl.text = x)),
+          ]),
+          const SizedBox(height: 6),
+          TextField(controller: catCtl, decoration: const InputDecoration(labelText: 'مثلاً كهربا ماما (اختياري)')),
+        ],
+        if (type == tExpense || type == tWithdraw || (type == tBill && trustPid.isEmpty)) ...[
           const SectionTitle('لمين؟ (اختياري)'),
           OutlinedButton.icon(
             onPressed: () => pickPerson(familyOnly: true),
@@ -5525,11 +6619,13 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
                 borderRadius: BorderRadius.circular(14),
                 border: Border.all(color: C.blue.withValues(alpha: 0.4))),
             child: Text(
-                'الفلوس دي بتتخصم من المكان هنا، ومش بتتحسب صرف. بعد ما تسجّل هتبعت ملف صغير على واتساب لـ ${d.otherName}، '
-                'وهو يدوس «تحديث» (أو «استلم تحويل») فتدخل عنده.',
+                'الفلوس دي بتتخصم من المكان هنا، ومش بتتحسب صرف. أول ما تدوس «سجّل» هتفتحلك المشاركة على طول '
+                '(واتساب) تبعت الملف لـ ${d.otherName}. ولو ماوصلش، التحويل كمان ماشي جوه «ابعت نسختي» — '
+                'وهو يدوس «تحديث» فيتسجل عنده مرة واحدة بس.',
                 style: const TextStyle(fontSize: 12.5)),
           ),
         ],
+        photoSection(),
         TextField(
           controller: noteCtl,
           maxLines: 2,
@@ -5851,6 +6947,29 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     balanceGuard.attach(own, persist);
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkStorage());
+    // v9: التنبيهات تتجدول من جديد مع كل فتحة
+    if (own.remindersOn) Notifier.scheduleSoon(own);
+    _initShortcuts();
+  }
+
+  /// v9: اختصارات أيقونة التطبيق (دوس مطوّل على الأيقونة): «مصروف» و«🎤 قول»
+  void _initShortcuts() {
+    if (!Platform.isAndroid) return;
+    try {
+      const qa = QuickActions();
+      qa.initialize((t) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          exitView();
+          if (t == 'a2r_expense') openForm(tExpense);
+          if (t == 'a2r_voice') openForm(tExpense, autoVoice: true);
+        });
+      }).catchError((_) {});
+      qa.setShortcutItems(const [
+        ShortcutItem(type: 'a2r_expense', localizedTitle: 'مصروف'),
+        ShortcutItem(type: 'a2r_voice', localizedTitle: '🎤 قول المصروف'),
+      ]).catchError((_) {});
+    } catch (_) {}
   }
 
   @override
@@ -5896,30 +7015,54 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     await Store.save(d);
     _backupTimer?.cancel();
     _backupTimer = Timer(const Duration(seconds: 4), () => writeAutoBackup(d));
+    if (d.remindersOn) Notifier.scheduleSoon(d);
     if (mounted) setState(() {});
   }
 
-  Future<void> openForm(String type, {Txn? existing, Bill? bill, String? billMonth, String? personId}) async {
-    if (blockedInView()) return;
+  /// v9: بعد أي صرف — لو بند عدّى 80% أو 100% من ميزانيته (مرة واحدة لكل مستوى في الشهر)
+  Future<void> checkBudgets(String mk) async {
+    final hits = own.budgetCrossings(mk);
+    if (hits.isEmpty) return;
+    await Store.save(own);
+    for (final b in hits) {
+      final msg = b.level >= 100
+          ? 'ميزانية «${b.key}» خلصت: اتصرف ${egp(b.spent)} من ${egp(b.limit)}'
+          : 'ميزانية «${b.key}» قرّبت تخلص: ${b.pct}% (${egp(b.spent)} من ${egp(b.limit)})';
+      if (mounted) toast(context, msg, bad: b.level >= 100);
+      if (own.remindersOn) await Notifier.showNow('budget|$mk|${b.key}|${b.level}', 'الميزانية', msg);
+    }
+  }
+
+  Future<Txn?> openForm(String type,
+      {Txn? existing, Bill? bill, String? billMonth, String? personId, Txn? prefill, String? contextLine, bool autoVoice = false}) async {
+    if (blockedInView()) return null;
     final r = await Navigator.push<TxnFormResult>(
       context,
       MaterialPageRoute(
           builder: (_) => TxnFormScreen(
-              data: d, type: type, existing: existing, bill: bill, billMonth: billMonth, presetPersonId: personId)),
+              data: d,
+              type: type,
+              existing: existing,
+              bill: bill,
+              billMonth: billMonth,
+              presetPersonId: personId,
+              prefill: prefill,
+              contextLine: contextLine,
+              autoVoice: autoVoice)),
     );
     if (r == null) {
       await persist(); // ممكن يكون اتضاف شخص أو بند
-      return;
+      return null;
     }
     if (r.resend && existing != null) {
       await sendTransfer(existing);
-      return;
+      return null;
     }
     if (r.deleted && existing != null) {
       d.removeTxn(existing.id);
       await persist();
       if (mounted) toast(context, 'اتمسحت');
-      return;
+      return null;
     }
     if (r.saved != null) {
       d.upsert(r.saved!);
@@ -5930,15 +7073,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             balanceGuard.enabled
                 ? '${kTypeLabels[t.type]} ${egp(t.amount)} • ${d.placeName(t.placeId)}'
                 : '${kTypeLabels[t.type]} ${egp(t.amount)} • ${d.placeName(t.placeId)} دلوقتي ${egp(d.balanceOf(t.placeId))}');
-        if (t.type == tToPhone && existing == null) {
-          final go = await confirmDialog(context, 'تبعت التحويل؟',
-              'هيتعمل ملف صغير بـ ${egp(t.amount)} تبعته على واتساب للتليفون التاني.\n'
-                  'وتقدر تبعته تاني بعدين من العملية نفسها.',
-              yes: 'ابعته', no: 'بعدين');
-          if (go) await sendTransfer(t);
-        }
+        // v9: «حوّل» ← المشاركة على طول (من غير سؤال). وتقدر تبعته تاني من العملية نفسها.
+        if (t.type == tToPhone && existing == null) await sendTransfer(t);
+        if (t.isSpend) await checkBudgets(monthKeyOf(parseIso(t.date)));
       }
+      return r.saved;
     }
+    return null;
   }
 
   /// ملف التحويل ← واتساب (أو أي برنامج)
@@ -6011,12 +7152,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       toast(context, 'التحويل ده اتسجل قبل كده', bad: true);
       return;
     }
-    final amt = (pick.json['amount'] as num?)?.toInt() ?? 0;
-    final placeId = await pickPlace(context, d, title: 'الـ ${egp(amt)} هتدخل فين؟');
-    if (placeId == null || !mounted) return;
-    final r = d.importTransferJson(pick.json, placeId);
-    if (r.ok) await persist();
-    if (mounted) toast(context, r.message, bad: !r.ok);
+    if ('${pick.json['fromPhoneId']}' == d.phoneId) {
+      toast(context, 'التحويل ده طالع من التليفون ده نفسه — افتحه على التليفون التاني', bad: true);
+      return;
+    }
+    final res = await receiveOneTransfer(pick.json);
+    if (res == 2 && mounted) toast(context, 'اتربط باللي سجلته بإيدك — مش هيتسجل مرتين');
   }
 
   /// البادج اللي فوق ← تبديل الفرجة بين التليفونين (تغيير الاسم من الإعدادات بس)
@@ -6113,6 +7254,10 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             if (t.byOther) ...[
               const SizedBox(height: 10),
               AuthorChip(t: t),
+            ],
+            if (t.photo.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              ReceiptPhoto(name: t.photo),
             ],
             const SizedBox(height: 12),
             if (t.pending && t.authorId == own.phoneId)
@@ -6252,22 +7397,69 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (changed) await persist();
     if (!mounted) return;
     _refreshView();
-    // التحويلات: كل واحد بيختار المكان اللي هيدخله (ولو اتلغى يفضل للمرة الجاية)
-    var trDone = 0;
+    // التحويلات (من الملفات الصغيرة أو من جوه النسخة): مرة واحدة بس لكل رقم تحويل
+    var trDone = 0, trLinked = 0;
     for (final j in plan.transfers) {
       if (!mounted) return;
-      final amt = (j['amount'] as num?)?.toInt() ?? 0;
-      final pid = await pickPlace(context, d, title: 'تحويل ${egp(amt)} من ${j['fromPhoneName'] ?? d.otherName} — هيدخل فين؟');
-      if (pid == null) continue;
-      final r = d.importTransferJson(j, pid);
-      if (r.ok) {
-        trDone++;
+      if (d.hasReceivedTransfer('${j['id']}')) continue;
+      final ok = await receiveOneTransfer(j);
+      if (ok == 1) trDone++;
+      if (ok == 2) trLinked++;
+    }
+    if (trLinked > 0) msgs.add('$trLinked تحويل اتربط باللي سجلته بإيدك (من غير تكرار)');
+    if (trDone > 0) msgs.add('اتسجل $trDone تحويل');
+    if (plan.transfers.length > trDone + trLinked) msgs.add('${plan.transfers.length - trDone} تحويل لسه مستني (دوس تحديث تاني)');
+    if (mounted) toast(context, msgs.isEmpty ? 'مفيش نسخة أحدث من ${d.otherName}' : msgs.join(' • '));
+  }
+
+  /// v9: تحويل واحد جاي: لو في «إضافة رصيد» بإيدك زيه ← «ده نفس اللي سجلته بإيدك؟»
+  /// غير كده ← المكان المحفوظ (أو تختار). 0 = لسه • 1 = اتسجل • 2 = اتربط • 3 = اتجاهل
+  Future<int> receiveOneTransfer(Map<String, dynamic> j) async {
+    final d = own;
+    final amt = (j['amount'] as num?)?.toInt() ?? 0;
+    final from = '${j['fromPhoneName'] ?? d.otherName}';
+    final m = d.manualMatchFor(j);
+    if (m != null && mounted) {
+      final same = await confirmDialog(
+          context,
+          'ده نفس اللي سجلته بإيدك؟',
+          'جالك تحويل ${egp(amt)} من $from يوم ${arDateShort('${j['date']}')}.\n'
+              'وانت مسجّل بإيدك «إضافة رصيد» ${egp(m.amount)} في ${d.placeName(m.placeId)} يوم ${arDateShort(m.date)} (من التليفون التاني).\n\n'
+              'آه = نفس الفلوس (مش هتتسجل مرتين) • لأ = سجّل التحويل كمان',
+          yes: 'آه ده هو',
+          no: 'لأ، سجّله');
+      if (same) {
+        d.linkManualTransfer(m, j);
         await persist();
+        return 2;
       }
     }
-    if (trDone > 0) msgs.add('اتسجل $trDone تحويل');
-    if (plan.transfers.length > trDone) msgs.add('${plan.transfers.length - trDone} تحويل لسه مستني (دوس تحديث تاني)');
-    if (mounted) toast(context, msgs.isEmpty ? 'مفيش نسخة أحدث من ${d.otherName}' : msgs.join(' • '));
+    if (!mounted) return 0;
+    String? pid = d.placeById(d.transferInPlaceId) != null ? d.transferInPlaceId : null;
+    if (pid == null) {
+      pid = await pickPlace(context, d, title: 'تحويل ${egp(amt)} من $from — هيدخل فين؟');
+      if (pid == null) {
+        if (!mounted) return 0;
+        final ign = await confirmDialog(context, 'تسيبه للمرة الجاية؟',
+            'تحويل ${egp(amt)} من $from يوم ${arDateShort('${j['date']}')}.\nلو اتسجل قبل كده بطريقة تانية تقدر تتجاهله خالص.',
+            yes: 'تجاهله خالص', no: 'سيبه للمرة الجاية', danger: true);
+        if (ign) {
+          d.trIgnored.add('${j['id']}');
+          await persist();
+          return 3;
+        }
+        return 0;
+      }
+      if (!mounted) return 0;
+      final remember = await confirmDialog(context, 'المرة الجاية كمان؟',
+          'التحويلات اللي جاية تدخل ${d.placeName(pid)} على طول من غير ما أسألك؟ (تقدر تغيّره من الإعدادات)',
+          yes: 'آه على طول', no: 'لأ اسألني');
+      if (remember) d.transferInPlaceId = pid;
+    }
+    final r = d.importTransferJson(j, pid);
+    if (r.ok) await persist();
+    if (mounted) toast(context, r.message, bad: !r.ok);
+    return r.ok ? 1 : 0;
   }
 
   /// «ابدأ بأرصدتك»: كل الأماكن في شاشة واحدة
@@ -6283,8 +7475,9 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> openTxn(Txn t) =>
-      viewOnly ? showTxnInfo(t) : openForm(t.type, existing: t, bill: t.type == tBill ? d.billById(t.billId) : null);
+  Future<void> openTxn(Txn t) => viewOnly
+      ? showTxnInfo(t)
+      : openForm(t.type, existing: t, bill: (t.type == tBill || t.type == tTrustPay) ? d.billById(t.billId) : null);
 
   /// v6: وانا بتفرج على التليفون التاني ← أسجّل له مصروف من أماكنه. بيتحفظ عندي «لسه ماوصلتش» ويتبعت مع «ابعت نسختي».
   Future<void> openPeerExpense() async {
@@ -6359,7 +7552,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
               crossAxisSpacing: 10,
               physics: const NeverScrollableScrollPhysics(),
               children: [
-                for (final t in [tExpense, tWithdraw, tAdd, tTransfer, tAdvance, tRepay, tToPhone, tFromPhone])
+                for (final t in [tExpense, tWithdraw, tAdd, tTransfer, tAdvance, tRepay, tToPhone, tFromPhone, tTrustIn])
                   InkWell(
                     borderRadius: BorderRadius.circular(18),
                     onTap: () {
@@ -6579,6 +7772,7 @@ class HomeTab extends StatelessWidget {
             ),
           ),
       ]),
+      if (!shell.viewOnly) HomePlanCards(shell: shell),
       if (due.isNotEmpty) ...[
         const SectionTitle('فواتير لازم تتدفع'),
         for (final b in due)
@@ -6589,7 +7783,8 @@ class HomeTab extends StatelessWidget {
               shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(16), side: BorderSide(color: C.red.withValues(alpha: 0.5))),
               leading: const Icon(Icons.notifications_active_rounded, color: C.red),
-              title: Text(b.name, style: const TextStyle(fontWeight: FontWeight.w800)),
+              title: Text(b.ownerId.isEmpty ? b.name : '${b.name} • ${d.personName(b.ownerId)}',
+                  style: const TextStyle(fontWeight: FontWeight.w800)),
               subtitle: Text(billDueText(b, mk), style: const TextStyle(color: C.muted)),
               trailing: shell.viewOnly
                   ? null
@@ -6881,7 +8076,7 @@ class _RecordsTabState extends State<RecordsTab> {
       SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(children: [
-          for (final f in ['', tExpense, tBill, tWithdraw, tAdd, tTransfer, tAdvance, tRepay, tToPhone, tFromPhone])
+          for (final f in ['', tExpense, tBill, tWithdraw, tAdd, tTransfer, tAdvance, tRepay, tToPhone, tFromPhone, tTrustIn, tTrustPay, tSave, tJamPay])
             Padding(
               padding: const EdgeInsetsDirectional.only(end: 6),
               child: ChoiceChip(
@@ -7063,7 +8258,7 @@ class BillsTab extends StatelessWidget {
   Future<void> editBill(BuildContext context, {Bill? b}) async {
     if (shell.blockedInView()) return;
     final d = shell.d;
-    final r = await showDialog<Bill>(context: context, builder: (_) => BillDialog(bill: b, names: List.of(d.billNames)));
+    final r = await showDialog<Bill>(context: context, builder: (_) => BillDialog(bill: b, names: List.of(d.billNames), data: d));
     if (r == null) return;
     r.name = d.addBillName(r.name);
     final i = d.bills.indexWhere((x) => x.id == r.id);
@@ -7079,7 +8274,10 @@ class BillsTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final d = shell.d;
     final mk = shell.month;
-    final active = d.bills.where((b) => b.active).toList()..sort((a, b) => a.dueDay.compareTo(b.dueDay));
+    final allActive = d.bills.where((b) => b.active).toList()..sort((a, b) => a.dueDay.compareTo(b.dueDay));
+    final active = allActive.where((b) => b.ownerId.isEmpty).toList();
+    final others = allActive.where((b) => b.ownerId.isNotEmpty).toList();
+    final owners = <String>[for (final b in others) b.ownerId].toSet().toList();
     final paid = active.where((b) => d.billPayment(b.id, mk) != null).length;
     final paidSum = active.fold<int>(0, (s, b) => s + (d.billPayment(b.id, mk)?.amount ?? 0));
     Widget group(String kind) {
@@ -7093,6 +8291,8 @@ class BillsTab extends StatelessWidget {
 
     return ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 100), children: [
       MonthSwitcher(month: mk, onChanged: shell.setMonth),
+      PlanHub(shell: shell),
+      const SizedBox(height: 10),
       Container(
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(color: C.card, borderRadius: BorderRadius.circular(20), border: Border.all(color: C.line)),
@@ -7108,7 +8308,11 @@ class BillsTab extends StatelessWidget {
       ),
       group('بيت'),
       group('نت'),
-      if (active.isEmpty)
+      for (final o in owners) ...[
+        SectionTitle('فواتير ${d.personName(o)} (من أمانته)'),
+        for (final b in others.where((b) => b.ownerId == o)) _billTile(context, d, b, mk),
+      ],
+      if (allActive.isEmpty)
         const Padding(
             padding: EdgeInsets.all(20),
             child: Text('ضيف فواتيرك الشهرية (كهربا، ميه، غاز، نت…) — بتتكرر كل شهر لوحدها',
@@ -7168,10 +8372,1147 @@ class BillsTab extends StatelessWidget {
   }
 }
 
+// ==================== v9: الخطط (أمانات • أقساط • جمعيات • تحويش • متكرر • ميزانية • رسوم) ====================
+
+/// خانة في شاشة إدخال صغيرة
+class FSpec {
+  final String key, label;
+  final String kind; // text | money | int | month
+  final String init;
+  final int minV, maxV;
+  final String hint;
+  const FSpec(this.key, this.label, {this.kind = 'text', this.init = '', this.minV = 1, this.maxV = 31, this.hint = ''});
+}
+
+/// شاشة إدخال بسيطة (اسم + مبالغ + أيام + شهور). بترجع النصوص (الشهر yyyy-mm).
+Future<Map<String, String>?> fieldsDialog(BuildContext context, String title, List<FSpec> fields, {String? note}) =>
+    showDialog<Map<String, String>>(context: context, builder: (_) => _FieldsDialog(title: title, fields: fields, note: note));
+
+class _FieldsDialog extends StatefulWidget {
+  final String title;
+  final List<FSpec> fields;
+  final String? note;
+  const _FieldsDialog({required this.title, required this.fields, this.note});
+  @override
+  State<_FieldsDialog> createState() => _FieldsDialogState();
+}
+
+class _FieldsDialogState extends State<_FieldsDialog> {
+  final ctl = <String, TextEditingController>{};
+  final vals = <String, String>{};
+  String? err;
+
+  @override
+  void initState() {
+    super.initState();
+    for (final f in widget.fields) {
+      if (f.kind == 'text' || f.kind == 'money') {
+        ctl[f.key] = TextEditingController(text: f.init);
+      } else {
+        vals[f.key] = f.init.isNotEmpty ? f.init : (f.kind == 'month' ? monthKeyOf(DateTime.now()) : '${f.minV}');
+      }
+    }
+  }
+
+  Widget stepper(FSpec f) {
+    final v = vals[f.key]!;
+    final isMonth = f.kind == 'month';
+    void step(int dlt) => setState(() {
+          if (isMonth) {
+            vals[f.key] = addMonths(v, dlt);
+          } else {
+            var n = (int.tryParse(v) ?? f.minV) + dlt;
+            if (n < f.minV) n = f.maxV;
+            if (n > f.maxV) n = f.minV;
+            vals[f.key] = '$n';
+          }
+        });
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(children: [
+        Expanded(child: Text(f.label)),
+        IconButton(onPressed: () => step(-1), icon: const Icon(Icons.remove_rounded)),
+        Text(isMonth ? monthLabel(v) : v, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+        IconButton(onPressed: () => step(1), icon: const Icon(Icons.add_rounded)),
+      ]),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: Text(widget.title, style: const TextStyle(fontWeight: FontWeight.w800)),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            if (widget.note != null) Text(widget.note!, style: const TextStyle(color: C.muted, fontSize: 12)),
+            for (final f in widget.fields)
+              if (f.kind == 'text' || f.kind == 'money')
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: TextField(
+                    controller: ctl[f.key],
+                    keyboardType: f.kind == 'money' ? const TextInputType.numberWithOptions(decimal: true) : TextInputType.text,
+                    decoration: InputDecoration(
+                        labelText: f.label, suffixText: f.kind == 'money' ? 'جنيه' : null, helperText: f.hint.isEmpty ? null : f.hint),
+                  ),
+                )
+              else
+                stepper(f),
+            if (err != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(err!, style: const TextStyle(color: C.red))),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('إلغاء')),
+          FilledButton(
+            onPressed: () {
+              final out = <String, String>{...vals};
+              for (final f in widget.fields) {
+                if (ctl[f.key] == null) continue;
+                final t = ctl[f.key]!.text.trim();
+                if (f.kind == 'money' && t.isNotEmpty && parseMoney(t) == null) {
+                  setState(() => err = 'مبلغ «${f.label}» مكتوب غلط');
+                  return;
+                }
+                out[f.key] = f.kind == 'money' ? '${parseMoney(t) ?? 0}' : cleanLabel(t);
+              }
+              if ((out['name'] ?? 'x').isEmpty) {
+                setState(() => err = 'اكتب الاسم');
+                return;
+              }
+              Navigator.pop(context, out);
+            },
+            child: const Text('حفظ'),
+          ),
+        ],
+      );
+}
+
+String _m(int p) => p > 0 ? money(p).replaceAll(',', '') : '';
+
+/// كارت صغير موحّد
+Widget planCard({required Color color, required Widget child, VoidCallback? onTap}) => Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Material(
+        color: C.card,
+        borderRadius: BorderRadius.circular(18),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(borderRadius: BorderRadius.circular(18), border: Border.all(color: color.withValues(alpha: 0.55))),
+            child: child,
+          ),
+        ),
+      ),
+    );
+
+Widget kv(String k, String v, {Color c = C.text, bool bold = false}) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(children: [
+        Expanded(child: Text(k, style: const TextStyle(color: C.muted, fontSize: 13))),
+        const SizedBox(width: 8),
+        Flexible(child: Text(v, textAlign: TextAlign.end, style: TextStyle(color: c, fontWeight: bold ? FontWeight.w900 : FontWeight.w700))),
+      ]),
+    );
+
+Widget progressBar(double v, Color c) => ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: LinearProgressIndicator(value: v.clamp(0.0, 1.0), minHeight: 9, color: c, backgroundColor: C.bg2),
+    );
+
+/// المربعات اللي فوق في تبويب الفواتير
+class PlanHub extends StatelessWidget {
+  final _HomeShellState shell;
+  const PlanHub({super.key, required this.shell});
+
+  @override
+  Widget build(BuildContext context) {
+    final d = shell.d;
+    Widget tile(IconData ic, String l, Color c, Widget Function() page, {String? badge}) => InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () async {
+            if (shell.viewOnly && l != 'رسوم') {
+              shell.blockedInView();
+              return;
+            }
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => page()));
+            await shell.persist();
+          },
+          child: Container(
+            width: 96,
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+            decoration: BoxDecoration(
+                color: c.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(16), border: Border.all(color: c.withValues(alpha: 0.45))),
+            child: Column(children: [
+              Badge(isLabelVisible: badge != null, label: Text(badge ?? ''), child: Icon(ic, color: c)),
+              const SizedBox(height: 4),
+              Text(l, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+            ]),
+          ),
+        );
+    final rec = d.recurringDue(DateTime.now()).length;
+    return Wrap(spacing: 8, runSpacing: 8, alignment: WrapAlignment.center, children: [
+      tile(Icons.volunteer_activism_rounded, 'فلوس أمانة', C.mine, () => TrustScreen(shell: shell)),
+      tile(Icons.credit_card_rounded, 'أقساط عليا', C.red, () => DebtsScreen(shell: shell)),
+      tile(Icons.groups_rounded, 'جمعيات', C.blue, () => JamiyasScreen(shell: shell)),
+      tile(Icons.savings_rounded, 'تحويش', C.emerald, () => GoalsScreen(shell: shell)),
+      tile(Icons.event_repeat_rounded, 'متكرر', C.gold, () => RecurringScreen(shell: shell), badge: rec > 0 ? '$rec' : null),
+      tile(Icons.pie_chart_rounded, 'ميزانية', C.violet, () => BudgetsScreen(shell: shell)),
+      tile(Icons.bar_chart_rounded, 'رسوم', C.gold, () => ChartsScreen(shell: shell)),
+    ]);
+  }
+}
+
+/// كروت الرئيسية: مستني موافقتك • الميزانية • أقساط وجمعيات قربت • الأمانات
+class HomePlanCards extends StatelessWidget {
+  final _HomeShellState shell;
+  const HomePlanCards({super.key, required this.shell});
+
+  @override
+  Widget build(BuildContext context) {
+    final d = shell.own;
+    final now = DateTime.now();
+    final mk = monthKeyOf(now);
+    final t0 = DateTime(now.year, now.month, now.day);
+    final rec = d.recurringDue(now);
+    final bud = d.budgetStates(mk).where((b) => b.level > 0).toList();
+    final debts = d.debts.where((x) => d.debtDueIn(x, mk) && dayIn(mk, x.dueDay).difference(t0).inDays <= 3).toList();
+    final jams = d.jamiyas
+        .where((x) => x.active && x.covers(mk) && d.jamPayment(x.id, mk) == null && dayIn(mk, x.payDay).difference(t0).inDays <= 3)
+        .toList();
+    final prev = addMonths(mk, -1);
+    final trustEnd = d.trustPersons.where((p) => d.trustNeedsEndChoice(p.id, prev, now)).toList();
+    final trust = d.trustPersons;
+    String dueTxt(DateTime due) {
+      final diff = due.difference(t0).inDays;
+      return diff < 0 ? 'متأخر ${-diff} يوم' : diff == 0 ? 'النهارده' : 'فاضل $diff يوم (${due.day}/${due.month})';
+    }
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (rec.isNotEmpty) ...[
+        const SectionTitle('مستني موافقتك'),
+        for (final r in rec)
+          planCard(
+            color: C.gold,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Row(children: [
+                const Icon(Icons.event_repeat_rounded, color: C.gold),
+                const SizedBox(width: 8),
+                Expanded(child: Text(r.name, style: const TextStyle(fontWeight: FontWeight.w800))),
+                Text(r.amount > 0 ? egp(r.amount) : '', style: const TextStyle(fontWeight: FontWeight.w900)),
+              ]),
+              Text('كل شهر يوم ${r.day} • من ${d.placeName(r.placeId)} — مش هيتسجل غير لما توافق',
+                  style: const TextStyle(color: C.muted, fontSize: 12)),
+              const SizedBox(height: 6),
+              Row(children: [
+                Expanded(
+                  child: FilledButton(
+                    onPressed: () => shell.openForm(r.type,
+                        prefill: d.recurringDraft(r, now), contextLine: 'متكرر: ${r.name} — راجع ودوس «سجّل»'),
+                    child: const Text('راجع وسجّل'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  onPressed: () async {
+                    d.recurDone['${r.id}|$mk'] = 'skip';
+                    await shell.persist();
+                  },
+                  child: const Text('مش الشهر ده'),
+                ),
+              ]),
+            ]),
+          ),
+      ],
+      if (bud.isNotEmpty) ...[
+        const SectionTitle('الميزانية'),
+        for (final b in bud)
+          planCard(
+            color: b.level >= 100 ? C.red : C.gold,
+            onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => BudgetsScreen(shell: shell))),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Text(b.level >= 100 ? '«${b.key}» خلصت ميزانيته' : '«${b.key}» قرّب يخلص (${b.pct}%)',
+                  style: TextStyle(fontWeight: FontWeight.w800, color: b.level >= 100 ? C.red : C.gold)),
+              const SizedBox(height: 4),
+              progressBar(b.spent / b.limit, b.level >= 100 ? C.red : C.gold),
+              const SizedBox(height: 2),
+              Text('اتصرف ${egp(b.spent)} من ${egp(b.limit)}', style: const TextStyle(color: C.muted, fontSize: 12)),
+            ]),
+          ),
+      ],
+      if (debts.isNotEmpty || jams.isNotEmpty) ...[
+        const SectionTitle('أقساط وجمعيات لازم تتدفع'),
+        for (final x in debts)
+          planCard(
+            color: C.red,
+            child: Row(children: [
+              const Icon(Icons.credit_card_rounded, color: C.red),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('قسط ${x.name}', style: const TextStyle(fontWeight: FontWeight.w800)),
+                Text('${egp(x.installment)} • ${dueTxt(dayIn(mk, x.dueDay))}', style: const TextStyle(color: C.muted, fontSize: 12)),
+              ])),
+              FilledButton(
+                  onPressed: () => shell.openForm(tExpense, prefill: d.debtDraft(x, mk), contextLine: 'قسط ${x.name} • ${monthLabel(mk)}'),
+                  child: const Text('ادفع')),
+            ]),
+          ),
+        for (final x in jams)
+          planCard(
+            color: C.blue,
+            child: Row(children: [
+              const Icon(Icons.groups_rounded, color: C.blue),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('قسط جمعية ${x.name}', style: const TextStyle(fontWeight: FontWeight.w800)),
+                Text('${egp(x.installment)} • ${dueTxt(dayIn(mk, x.payDay))}', style: const TextStyle(color: C.muted, fontSize: 12)),
+              ])),
+              FilledButton(onPressed: () => payJamiya(shell, x, mk), child: const Text('ادفع')),
+            ]),
+          ),
+      ],
+      if (trust.isNotEmpty) ...[
+        SectionTitle('فلوس أمانة',
+            trailing: TextButton(
+                onPressed: () async {
+                  await Navigator.push(context, MaterialPageRoute(builder: (_) => TrustScreen(shell: shell)));
+                  await shell.persist();
+                },
+                child: const Text('افتح'))),
+        for (final p in trustEnd)
+          planCard(
+            color: C.gold,
+            child: trustEndBox(context, shell, p, prev),
+          ),
+        planCard(
+          color: C.mine,
+          onTap: () async {
+            await Navigator.push(context, MaterialPageRoute(builder: (_) => TrustScreen(shell: shell)));
+            await shell.persist();
+          },
+          child: Column(children: [
+            for (final p in trust)
+              Builder(builder: (_) {
+                final tm = d.trustMonth(p.id, mk);
+                final left = d.trustBillsLeft(p.id, mk).length;
+                return kv('${p.name}${left > 0 ? ' • فاضل $left فاتورة' : ''}',
+                    tm.owesMe > 0 ? 'ليا عنده ${egp(tm.owesMe)}' : 'الباقي ${egp(tm.remaining)}',
+                    c: tm.owesMe > 0 ? C.red : C.emerald, bold: true);
+              }),
+          ]),
+        ),
+      ],
+    ]);
+  }
+}
+
+Future<void> payJamiya(_HomeShellState shell, Jamiya x, String mk) => shell.openForm(tJamPay,
+    prefill: Txn(id: newId('tx'), type: tJamPay, amount: x.installment, date: isoDate(DateTime.now()), placeId: '', refId: x.id, billMonth: mk),
+    contextLine: 'قسط جمعية ${x.name} • ${monthLabel(mk)} (مش صرف — فلوسك راجعالك في دورك)');
+
+/// آخر الشهر: باقي أمانة ← ترحّله ولا ترجّعه
+Widget trustEndBox(BuildContext context, _HomeShellState shell, Person p, String mk) {
+  final d = shell.own;
+  final tm = d.trustMonth(p.id, mk);
+  return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+    Text('فاضل ${egp(tm.remaining)} من فلوس ${p.name} (${monthLabel(mk)})', style: const TextStyle(fontWeight: FontWeight.w800)),
+    const Text('ترحّله للشهر الجاي ولا رجّعته له؟', style: TextStyle(color: C.muted, fontSize: 12)),
+    const SizedBox(height: 6),
+    Row(children: [
+      Expanded(
+        child: OutlinedButton(
+          onPressed: () async {
+            d.trustEnd['${p.id}|$mk'] = 'carry';
+            await shell.persist();
+          },
+          child: const Text('يترحّل'),
+        ),
+      ),
+      const SizedBox(width: 8),
+      Expanded(
+        child: FilledButton(
+          onPressed: () async {
+            final t = await shell.openForm(tTrustBack,
+                prefill: Txn(id: newId('tx'), type: tTrustBack, amount: tm.remaining, date: isoDate(DateTime.now()), placeId: '', personId: p.id),
+                contextLine: 'رجّعت الباقي لـ ${p.name}');
+            if (t != null) {
+              d.trustEnd['${p.id}|$mk'] = 'back';
+              await shell.persist();
+            }
+          },
+          child: const Text('رجّعته'),
+        ),
+      ),
+    ]),
+  ]);
+}
+
+// ---------- (J) فلوس أمانة ----------
+class TrustScreen extends StatefulWidget {
+  final _HomeShellState shell;
+  const TrustScreen({super.key, required this.shell});
+  @override
+  State<TrustScreen> createState() => _TrustScreenState();
+}
+
+class _TrustScreenState extends State<TrustScreen> {
+  _HomeShellState get sh => widget.shell;
+  MoneyData get d => sh.own;
+  String mk = monthKeyOf(DateTime.now());
+
+  Future<void> addPerson() async {
+    final r = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Text('مين اللي بيدّيك فلوس تدفعله بيها؟', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 8),
+            Flexible(
+              child: ListView(shrinkWrap: true, children: [
+                for (final p in d.people.where((p) => !d.isTrustPerson(p.id)))
+                  ListTile(leading: const Icon(Icons.person_rounded, color: C.emerald), title: Text(p.name), onTap: () => Navigator.pop(c, p.id)),
+                ListTile(
+                  leading: const Icon(Icons.person_add_alt_1_rounded, color: C.gold),
+                  title: const Text('اكتب اسم جديد', style: TextStyle(color: C.gold, fontWeight: FontWeight.w700)),
+                  onTap: () => Navigator.pop(c, '__new__'),
+                ),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+    if (r == null || !mounted) return;
+    if (r == '__new__') {
+      final n = await askText(context, 'الاسم', hint: 'بيتحفظ ويطلعلك في الاختيارات');
+      if (n == null) return;
+      d.addTrustPerson(n);
+    } else if (!d.trustPeople.contains(r)) {
+      d.trustPeople.add(r);
+    }
+    await sh.persist();
+    setState(() {});
+  }
+
+  Future<void> newBillFor(Person p) async {
+    final r = await showDialog<Bill>(
+        context: context,
+        builder: (_) => BillDialog(names: List.of(d.billNames), data: d, presetOwner: p.id));
+    if (r == null) return;
+    r.name = d.addBillName(r.name);
+    d.bills.add(r);
+    await sh.persist();
+    setState(() {});
+  }
+
+  Future<void> payFor(Person p) async {
+    final left = d.trustBillsLeft(p.id, mk);
+    final pick = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text('تدفع إيه لـ ${p.name}؟', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            for (final b in left)
+              ListTile(
+                  leading: const Icon(Icons.receipt_long_rounded, color: C.gold),
+                  title: Text(b.name),
+                  subtitle: Text(billDueText(b, mk), style: const TextStyle(color: C.muted, fontSize: 12)),
+                  onTap: () => Navigator.pop(c, b.id)),
+            ListTile(
+                leading: const Icon(Icons.edit_note_rounded, color: C.mine),
+                title: const Text('حاجة تانية (اكتب اسمها)'),
+                onTap: () => Navigator.pop(c, '')),
+          ]),
+        ),
+      ),
+    );
+    if (pick == null) return;
+    final b = d.billById(pick);
+    if (b != null) {
+      await sh.openForm(tBill, bill: b, billMonth: mk);
+    } else {
+      await sh.openForm(tTrustPay,
+          prefill: Txn(id: newId('tx'), type: tTrustPay, amount: 0, date: isoDate(DateTime.now()), placeId: '', personId: p.id));
+    }
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ps = d.trustPersons;
+    return Scaffold(
+      appBar: AppBar(title: const Text('فلوس أمانة / فواتير لغيري')),
+      floatingActionButton: FloatingActionButton.extended(
+          onPressed: addPerson, icon: const Icon(Icons.person_add_alt_1_rounded), label: const Text('ضيف شخص')),
+      body: ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 100), children: [
+        MonthSwitcher(month: mk, onChanged: (m) => setState(() => mk = m)),
+        const Text(
+            'الفلوس اللي حد بيدّيهالك تدفعله بيها فواتيره. مش دخل ليك ومش صرف منك — بس الأماكن (كاش/بنك…) بتبيّن الفلوس اللي معاك فعلاً. '
+            'لو الفواتير زادت عن اللي اداهولك بتتسجل عادي، والفرق بيبان «ليا عنده»، وأول فلوس يدّيهالك بتغطيه الأول.',
+            style: TextStyle(color: C.muted, fontSize: 12)),
+        const SizedBox(height: 10),
+        if (ps.isEmpty)
+          const Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('لسه مفيش حد — دوس «ضيف شخص» (من قايمة الناس أو اسم جديد)', textAlign: TextAlign.center, style: TextStyle(color: C.muted))),
+        for (final p in ps) personCard(p),
+      ]),
+    );
+  }
+
+  Widget personCard(Person p) {
+    final tm = d.trustMonth(p.id, mk);
+    final left = d.trustBillsLeft(p.id, mk);
+    final ts = d.trustTxns(p.id, mk);
+    final now = DateTime.now();
+    final prevNeeds = d.trustNeedsEndChoice(p.id, mk, now);
+    return planCard(
+      color: tm.owesMe > 0 ? C.red : C.mine,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          const Icon(Icons.volunteer_activism_rounded, color: C.mine),
+          const SizedBox(width: 8),
+          Expanded(child: Text(p.name, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900))),
+          PopupMenuButton<String>(
+            onSelected: (v) async {
+              if (v == 'bill') await newBillFor(p);
+              if (v == 'remove') {
+                if (d.trustBalance(p.id) != 0 || d.trustBills(p.id).isNotEmpty) {
+                  toast(context, 'لسه ليه رصيد أو فواتير — صفّيهم الأول', bad: true);
+                  return;
+                }
+                d.trustPeople.remove(p.id);
+                await sh.persist();
+                setState(() {});
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'bill', child: Text('فاتورة جديدة له')),
+              PopupMenuItem(value: 'remove', child: Text('شيله من الأمانات')),
+            ],
+          ),
+        ]),
+        if (tm.opening != 0)
+          kv(tm.opening > 0 ? 'مترحّل من اللي فات' : 'ليا عنده من اللي فات', egp(tm.opening.abs()), c: tm.opening > 0 ? C.text : C.red),
+        kv('استلمت منه', egp(tm.received), c: C.emerald),
+        kv('دفعتله', egp(tm.paid)),
+        if (tm.returned > 0) kv('رجّعتله', egp(tm.returned)),
+        const Divider(height: 12),
+        if (tm.owesMe > 0)
+          kv('ليا عنده', egp(tm.owesMe), c: C.red, bold: true)
+        else
+          kv('الباقي معايا من فلوسه', egp(tm.remaining), c: C.emerald, bold: true),
+        if (left.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          const Text('فواتير فاضلة الشهر ده', style: TextStyle(color: C.gold, fontWeight: FontWeight.w800)),
+          for (final b in left)
+            kv('• ${b.name}${b.usual > 0 ? ' ${egp(b.usual)}' : ''}', billDueText(b, mk), c: C.muted),
+          Builder(builder: (_) {
+            final need = left.fold<int>(0, (s, b) => s + b.usual);
+            if (need <= 0) return const SizedBox.shrink();
+            final after = tm.closing - need;
+            return Text(after < 0 ? 'لو اتدفعوا كلهم: ليا عنده ${egp(-after)}' : 'لو اتدفعوا كلهم: يفضل ${egp(after)}',
+                style: TextStyle(color: after < 0 ? C.red : C.muted, fontSize: 12));
+          }),
+        ],
+        if (prevNeeds) ...[const SizedBox(height: 8), trustEndBox(context, sh, p, mk)],
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: () async {
+                await sh.openForm(tTrustIn,
+                    prefill: Txn(id: newId('tx'), type: tTrustIn, amount: 0, date: isoDate(DateTime.now()), placeId: '', personId: p.id));
+                if (mounted) setState(() {});
+              },
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('استلمت منه'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: OutlinedButton.icon(onPressed: () => payFor(p), icon: const Icon(Icons.receipt_long_rounded), label: const Text('دفعتله')),
+          ),
+        ]),
+        if (ts.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          for (final t in ts)
+            TxnTile(data: d, t: t, onTap: () async {
+              await sh.openTxn(t);
+              if (mounted) setState(() {});
+            }),
+        ],
+      ]),
+    );
+  }
+}
+
+// ---------- (G) أقساط وديون عليا ----------
+class DebtsScreen extends StatefulWidget {
+  final _HomeShellState shell;
+  const DebtsScreen({super.key, required this.shell});
+  @override
+  State<DebtsScreen> createState() => _DebtsScreenState();
+}
+
+class _DebtsScreenState extends State<DebtsScreen> {
+  MoneyData get d => widget.shell.own;
+  final mk = monthKeyOf(DateTime.now());
+
+  Future<void> edit([Debt? x]) async {
+    final r = await fieldsDialog(context, x == null ? 'قسط / دين جديد' : 'تعديل', [
+      FSpec('name', 'اسمه (تلاجة، قرض، فلان…)', init: x?.name ?? ''),
+      FSpec('total', 'المبلغ اللي عليا كله', kind: 'money', init: _m(x?.total ?? 0), hint: 'لو دفعت منه قبل كده اكتب الفاضل بس'),
+      FSpec('inst', 'القسط الشهري', kind: 'money', init: _m(x?.installment ?? 0)),
+      FSpec('day', 'يوم الدفع في الشهر', kind: 'int', init: '${x?.dueDay ?? 1}'),
+      FSpec('start', 'أول شهر', kind: 'month', init: x?.startMonth ?? mk, minV: 0),
+    ]);
+    if (r == null) return;
+    final y = x ?? Debt(id: newId('db'), name: '', startMonth: mk);
+    y.name = r['name']!;
+    y.total = int.parse(r['total']!);
+    y.installment = int.parse(r['inst']!);
+    y.dueDay = int.parse(r['day']!);
+    y.startMonth = r['start']!;
+    if (x == null) d.debts.add(y);
+    await widget.shell.persist();
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('أقساط وديون عليا')),
+        floatingActionButton: FloatingActionButton.extended(onPressed: () => edit(), icon: const Icon(Icons.add_rounded), label: const Text('قسط جديد')),
+        body: ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 100), children: [
+          const Text('كل دفعة = مصروف عادي من مكان (بند «أقساط») — وبيجيلك تنبيه زي الفواتير.',
+              style: TextStyle(color: C.muted, fontSize: 12)),
+          const SizedBox(height: 8),
+          if (d.debts.isEmpty)
+            const Padding(padding: EdgeInsets.all(24), child: Text('مفيش أقساط', textAlign: TextAlign.center, style: TextStyle(color: C.muted))),
+          for (final x in d.debts)
+            Builder(builder: (_) {
+              final rem = d.debtRemaining(x);
+              final pay = d.debtPayment(x.id, mk);
+              final done = rem <= 0;
+              return planCard(
+                color: done ? C.emerald : (pay != null ? C.emerald : C.red),
+                onTap: () => edit(x),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Text(x.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+                  const SizedBox(height: 4),
+                  progressBar(x.total <= 0 ? 0 : d.debtPaid(x.id) / x.total, C.emerald),
+                  kv('اتدفع', egp(d.debtPaid(x.id)), c: C.emerald),
+                  kv('فاضل', egp(rem), c: done ? C.emerald : C.red, bold: true),
+                  kv('القسط', '${egp(x.installment)} • يوم ${x.dueDay}'),
+                  kv('فاضل كام شهر', done ? 'خلص' : '${d.debtMonthsLeft(x)} شهر'),
+                  const SizedBox(height: 6),
+                  if (done)
+                    const Text('خلص — مبروك', style: TextStyle(color: C.emerald, fontWeight: FontWeight.w800))
+                  else if (pay != null)
+                    Text('قسط ${monthLabel(mk)} اتدفع ${egp(pay.amount)} من ${d.placeName(pay.placeId)}', style: const TextStyle(color: C.emerald))
+                  else
+                    FilledButton(
+                      onPressed: () async {
+                        await widget.shell.openForm(tExpense, prefill: d.debtDraft(x, mk), contextLine: 'قسط ${x.name} • ${monthLabel(mk)}');
+                        if (mounted) setState(() {});
+                      },
+                      child: Text('ادفع قسط ${monthLabel(mk)}'),
+                    ),
+                  if (!x.active) const Text('موقوف', style: TextStyle(color: C.muted)),
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: TextButton(
+                      onPressed: () async {
+                        x.active = !x.active;
+                        await widget.shell.persist();
+                        setState(() {});
+                      },
+                      child: Text(x.active ? 'وقّفه' : 'شغّله'),
+                    ),
+                  ),
+                ]),
+              );
+            }),
+        ]),
+      );
+}
+
+// ---------- (F) الجمعيات ----------
+class JamiyasScreen extends StatefulWidget {
+  final _HomeShellState shell;
+  const JamiyasScreen({super.key, required this.shell});
+  @override
+  State<JamiyasScreen> createState() => _JamiyasScreenState();
+}
+
+class _JamiyasScreenState extends State<JamiyasScreen> {
+  MoneyData get d => widget.shell.own;
+  final mk = monthKeyOf(DateTime.now());
+
+  Future<void> edit([Jamiya? x]) async {
+    final r = await fieldsDialog(context, x == null ? 'جمعية جديدة' : 'تعديل الجمعية', [
+      FSpec('name', 'اسم الجمعية', init: x?.name ?? ''),
+      FSpec('inst', 'القسط الشهري', kind: 'money', init: _m(x?.installment ?? 0)),
+      FSpec('members', 'عدد الأعضاء (الشهور)', kind: 'int', init: '${x?.members ?? 10}', minV: 2, maxV: 60),
+      FSpec('start', 'بدأت شهر', kind: 'month', init: x?.startMonth ?? mk),
+      FSpec('turn', 'شهر دوري (أقبض)', kind: 'month', init: x?.turnMonth ?? mk),
+      FSpec('day', 'يوم الدفع', kind: 'int', init: '${x?.payDay ?? 1}'),
+    ]);
+    if (r == null) return;
+    final y = x ?? Jamiya(id: newId('jm'), name: '', startMonth: mk, turnMonth: mk);
+    y.name = r['name']!;
+    y.installment = int.parse(r['inst']!);
+    y.members = int.parse(r['members']!);
+    y.startMonth = r['start']!;
+    y.turnMonth = r['turn']!;
+    y.payDay = int.parse(r['day']!);
+    if (x == null) d.jamiyas.add(y);
+    await widget.shell.persist();
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('الجمعيات')),
+        floatingActionButton: FloatingActionButton.extended(onPressed: () => edit(), icon: const Icon(Icons.add_rounded), label: const Text('جمعية جديدة')),
+        body: ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 100), children: [
+          const Text('القسط بيتخصم من المكان بس مش بيتحسب صرف (دي فلوسك راجعالك). لما دورك ييجي سجّل «قبضت».',
+              style: TextStyle(color: C.muted, fontSize: 12)),
+          const SizedBox(height: 8),
+          if (d.jamiyas.isEmpty)
+            const Padding(padding: EdgeInsets.all(24), child: Text('مفيش جمعيات', textAlign: TextAlign.center, style: TextStyle(color: C.muted))),
+          for (final x in d.jamiyas)
+            Builder(builder: (_) {
+              final paidN = d.jamPaidCount(x.id);
+              final got = d.jamPayout(x.id);
+              final thisPaid = d.jamPayment(x.id, mk);
+              return planCard(
+                color: C.blue,
+                onTap: () => edit(x),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Text(x.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+                  const SizedBox(height: 4),
+                  progressBar(paidN / x.members, C.blue),
+                  kv('دفعت', '$paidN من ${x.members} قسط (${egp(paidN * x.installment)})'),
+                  kv('القسط', '${egp(x.installment)} • يوم ${x.payDay}'),
+                  kv('من ${monthLabel(x.startMonth)} لـ ${monthLabel(x.endMonth)}', ''),
+                  kv('دوري', '${monthLabel(x.turnMonth)} • ${egp(x.payout)}', c: C.gold, bold: true),
+                  kv('قبضتها؟', got == null ? 'لسه' : '${egp(got.amount)} في ${d.placeName(got.placeId)}', c: got == null ? C.muted : C.emerald),
+                  const SizedBox(height: 6),
+                  Row(children: [
+                    if (x.covers(mk))
+                      Expanded(
+                        child: thisPaid != null
+                            ? Text('قسط ${monthLabel(mk)} اتدفع', style: const TextStyle(color: C.emerald))
+                            : FilledButton(
+                                onPressed: () async {
+                                  await payJamiya(widget.shell, x, mk);
+                                  if (mounted) setState(() {});
+                                },
+                                child: Text('ادفع قسط ${monthLabel(mk)}')),
+                      ),
+                    if (got == null) ...[
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () async {
+                            await widget.shell.openForm(tJamGet,
+                                prefill: Txn(id: newId('tx'), type: tJamGet, amount: x.payout, date: isoDate(DateTime.now()), placeId: '', refId: x.id, billMonth: mk),
+                                contextLine: 'قبضت جمعية ${x.name} (مش دخل جديد — دي فلوسك)');
+                            if (mounted) setState(() {});
+                          },
+                          child: const Text('قبضت'),
+                        ),
+                      ),
+                    ],
+                  ]),
+                ]),
+              );
+            }),
+        ]),
+      );
+}
+
+// ---------- (F) التحويش ----------
+class GoalsScreen extends StatefulWidget {
+  final _HomeShellState shell;
+  const GoalsScreen({super.key, required this.shell});
+  @override
+  State<GoalsScreen> createState() => _GoalsScreenState();
+}
+
+class _GoalsScreenState extends State<GoalsScreen> {
+  MoneyData get d => widget.shell.own;
+
+  Future<void> edit([Goal? x]) async {
+    final r = await fieldsDialog(context, x == null ? 'هدف تحويش جديد' : 'تعديل', [
+      FSpec('name', 'بتحوّش لإيه؟', init: x?.name ?? ''),
+      FSpec('target', 'المبلغ المطلوب (اختياري)', kind: 'money', init: _m(x?.target ?? 0)),
+    ]);
+    if (r == null) return;
+    final y = x ?? Goal(id: newId('gl'), name: '');
+    y.name = r['name']!;
+    y.target = int.parse(r['target']!);
+    if (x == null) d.goals.add(y);
+    await widget.shell.persist();
+    setState(() {});
+  }
+
+  Future<void> move(Goal g, String type) async {
+    await widget.shell.openForm(type,
+        prefill: Txn(id: newId('tx'), type: type, amount: 0, date: isoDate(DateTime.now()), placeId: '', refId: g.id),
+        contextLine: type == tSave ? 'تحويش «${g.name}» (مش صرف — الفلوس بتتنقل من المكان للحصالة)' : 'سحب من تحويش «${g.name}»');
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('التحويش (الحصالة)')),
+        floatingActionButton: FloatingActionButton.extended(onPressed: () => edit(), icon: const Icon(Icons.add_rounded), label: const Text('هدف جديد')),
+        body: ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 100), children: [
+          const Text('الفلوس بتخرج من المكان للحصالة — مش صرف. والسحب منها بيرجعها لمكان.', style: TextStyle(color: C.muted, fontSize: 12)),
+          const SizedBox(height: 8),
+          if (d.goals.isEmpty)
+            const Padding(padding: EdgeInsets.all(24), child: Text('مفيش أهداف', textAlign: TextAlign.center, style: TextStyle(color: C.muted))),
+          for (final g in d.goals)
+            Builder(builder: (_) {
+              final sv = d.goalSaved(g.id);
+              return planCard(
+                color: C.emerald,
+                onTap: () => edit(g),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Text(g.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
+                  const SizedBox(height: 4),
+                  if (g.target > 0) progressBar(sv / g.target, C.emerald),
+                  kv('اتحوّش', egp(sv), c: C.emerald, bold: true),
+                  if (g.target > 0) kv('المطلوب', '${egp(g.target)} • فاضل ${egp(max(0, g.target - sv))}'),
+                  const SizedBox(height: 6),
+                  Row(children: [
+                    Expanded(child: FilledButton(onPressed: () => move(g, tSave), child: const Text('حوّش'))),
+                    const SizedBox(width: 8),
+                    Expanded(child: OutlinedButton(onPressed: sv > 0 ? () => move(g, tUnsave) : null, child: const Text('اسحب'))),
+                  ]),
+                ]),
+              );
+            }),
+        ]),
+      );
+}
+
+// ---------- (D) المتكرر ----------
+class RecurringScreen extends StatefulWidget {
+  final _HomeShellState shell;
+  const RecurringScreen({super.key, required this.shell});
+  @override
+  State<RecurringScreen> createState() => _RecurringScreenState();
+}
+
+class _RecurringScreenState extends State<RecurringScreen> {
+  MoneyData get d => widget.shell.own;
+
+  Future<void> edit([Recurring? x]) async {
+    final r = await fieldsDialog(context, x == null ? 'مصروف متكرر جديد' : 'تعديل', [
+      FSpec('name', 'اسمه (إيجار، مصروف العيال…)', init: x?.name ?? ''),
+      FSpec('amount', 'المبلغ', kind: 'money', init: _m(x?.amount ?? 0)),
+      FSpec('day', 'يومه في الشهر', kind: 'int', init: '${x?.day ?? 1}'),
+    ], note: 'في يومه بيظهرلك «مستني موافقتك» — عمره ما بيتسجل لوحده.');
+    if (r == null || !mounted) return;
+    final y = x ?? Recurring(id: newId('rc'), name: '');
+    y.name = r['name']!;
+    y.amount = int.parse(r['amount']!);
+    y.day = int.parse(r['day']!);
+    final g = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Text('النوع', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            for (final k in kGroups) ListTile(title: Text(k), selected: k == y.group, onTap: () => Navigator.pop(c, k)),
+          ]),
+        ),
+      ),
+    );
+    if (g != null) y.group = g;
+    if (!mounted) return;
+    final pl = await pickPlace(context, d, title: 'بيتدفع من أنهي مكان؟');
+    if (pl != null) y.placeId = pl;
+    y.category = d.addCategory(y.group, y.name);
+    if (x == null) d.recurring.add(y);
+    await widget.shell.persist();
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mk = monthKeyOf(DateTime.now());
+    return Scaffold(
+      appBar: AppBar(title: const Text('مصروفات متكررة')),
+      floatingActionButton: FloatingActionButton.extended(onPressed: () => edit(), icon: const Icon(Icons.add_rounded), label: const Text('متكرر جديد')),
+      body: ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 100), children: [
+        const Text('إيجار، نت، مصروف العيال… في يومه بيطلع في الرئيسية «مستني موافقتك» — بتراجعه وتدوس «سجّل».',
+            style: TextStyle(color: C.muted, fontSize: 12)),
+        const SizedBox(height: 8),
+        if (d.recurring.isEmpty)
+          const Padding(padding: EdgeInsets.all(24), child: Text('مفيش متكرر', textAlign: TextAlign.center, style: TextStyle(color: C.muted))),
+        for (final r in d.recurring)
+          planCard(
+            color: r.active ? C.gold : C.line,
+            onTap: () => edit(r),
+            child: Row(children: [
+              Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(r.name, style: const TextStyle(fontWeight: FontWeight.w800)),
+                Text('${egp(r.amount)} • يوم ${r.day} • ${r.group} • من ${d.placeName(r.placeId)}',
+                    style: const TextStyle(color: C.muted, fontSize: 12)),
+                Text(d.recurringDone(r, mk) ? '${monthLabel(mk)}: خلص' : '${monthLabel(mk)}: لسه',
+                    style: TextStyle(color: d.recurringDone(r, mk) ? C.emerald : C.gold, fontSize: 12)),
+              ])),
+              Switch(
+                  value: r.active,
+                  onChanged: (v) async {
+                    r.active = v;
+                    await widget.shell.persist();
+                    setState(() {});
+                  }),
+              IconButton(
+                  onPressed: () async {
+                    final ok = await confirmDialog(context, 'تمسحه؟', r.name, yes: 'امسح', danger: true);
+                    if (!ok) return;
+                    d.recurring.remove(r);
+                    await widget.shell.persist();
+                    setState(() {});
+                  },
+                  icon: const Icon(Icons.delete_outline_rounded, color: C.muted)),
+            ]),
+          ),
+      ]),
+    );
+  }
+}
+
+// ---------- (B) الميزانية ----------
+class BudgetsScreen extends StatefulWidget {
+  final _HomeShellState shell;
+  const BudgetsScreen({super.key, required this.shell});
+  @override
+  State<BudgetsScreen> createState() => _BudgetsScreenState();
+}
+
+class _BudgetsScreenState extends State<BudgetsScreen> {
+  MoneyData get d => widget.shell.own;
+  String mk = monthKeyOf(DateTime.now());
+
+  Future<void> setFor(String key) async {
+    final r = await fieldsDialog(context, key, [FSpec('amount', 'ميزانية الشهر', kind: 'money', init: _m(d.budgets[key] ?? 0))],
+        note: 'هتنبهك عند 80% وعند 100% — اكتب 0 عشان تشيلها');
+    if (r == null) return;
+    final v = int.parse(r['amount']!);
+    if (v <= 0) {
+      d.budgets.remove(key);
+    } else {
+      d.budgets[key] = v;
+    }
+    await widget.shell.persist();
+    setState(() {});
+  }
+
+  Future<void> add() async {
+    final keys = d.budgetKeys().where((k) => !d.budgets.containsKey(k)).toList();
+    final k = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Text('ميزانية لأنهي بند؟', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            Flexible(
+                child: ListView(shrinkWrap: true, children: [
+              for (final x in keys) ListTile(title: Text(x), onTap: () => Navigator.pop(c, x)),
+            ])),
+          ]),
+        ),
+      ),
+    );
+    if (k != null) await setFor(k);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final st = d.budgetStates(mk);
+    return Scaffold(
+      appBar: AppBar(title: const Text('ميزانية الشهر')),
+      floatingActionButton: FloatingActionButton.extended(onPressed: add, icon: const Icon(Icons.add_rounded), label: const Text('بند')),
+      body: ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 100), children: [
+        MonthSwitcher(month: mk, onChanged: (m) => setState(() => mk = m)),
+        const Text('بتتحسب من صرف التليفونين (لو استلمت نسخة التاني). فلوس الأمانة والتحويش والجمعيات مش داخلة.',
+            style: TextStyle(color: C.muted, fontSize: 12)),
+        const SizedBox(height: 8),
+        if (st.isEmpty)
+          const Padding(padding: EdgeInsets.all(24), child: Text('مفيش ميزانية — دوس «بند»', textAlign: TextAlign.center, style: TextStyle(color: C.muted))),
+        for (final b in st)
+          planCard(
+            color: b.level >= 100 ? C.red : (b.level >= 80 ? C.gold : C.emerald),
+            onTap: () => setFor(b.key),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Row(children: [
+                Expanded(child: Text(b.key, style: const TextStyle(fontWeight: FontWeight.w800))),
+                Text('${b.pct}%', style: TextStyle(fontWeight: FontWeight.w900, color: b.level >= 100 ? C.red : (b.level >= 80 ? C.gold : C.emerald))),
+              ]),
+              const SizedBox(height: 4),
+              progressBar(b.spent / b.limit, b.level >= 100 ? C.red : (b.level >= 80 ? C.gold : C.emerald)),
+              const SizedBox(height: 2),
+              Text('${egp(b.spent)} من ${egp(b.limit)} • فاضل ${egp(max(0, b.limit - b.spent))}', style: const TextStyle(color: C.muted, fontSize: 12)),
+            ]),
+          ),
+      ]),
+    );
+  }
+}
+
+// ---------- (E) الرسوم ----------
+const List<Color> kChartColors = [
+  Color(0xFF2BC0A0), Color(0xFFE0B04A), Color(0xFF4FA3E0), Color(0xFFE0605A),
+  Color(0xFF9C7BE0), Color(0xFF6FD06F), Color(0xFFE08A3C), Color(0xFF8A9BA8),
+];
+
+class PiePainter extends CustomPainter {
+  final List<int> values;
+  PiePainter(this.values);
+  @override
+  void paint(Canvas canvas, Size size) {
+    final total = values.fold<int>(0, (s, v) => s + v);
+    if (total <= 0) return;
+    final r = Rect.fromCircle(center: size.center(Offset.zero), radius: min(size.width, size.height) / 2);
+    var a = -pi / 2;
+    for (var i = 0; i < values.length; i++) {
+      final sw = 2 * pi * values[i] / total;
+      canvas.drawArc(r, a, sw, true, Paint()..color = kChartColors[i % kChartColors.length]);
+      a += sw;
+    }
+    canvas.drawCircle(r.center, r.width * 0.28, Paint()..color = C.card);
+  }
+
+  @override
+  bool shouldRepaint(covariant PiePainter old) => old.values.join(',') != values.join(',');
+}
+
+class BarsPainter extends CustomPainter {
+  final List<int> values;
+  final int highlight;
+  BarsPainter(this.values, this.highlight);
+  @override
+  void paint(Canvas canvas, Size size) {
+    final mx = values.fold<int>(1, max);
+    final n = values.length;
+    if (n == 0) return;
+    final w = size.width / n;
+    for (var i = 0; i < n; i++) {
+      final h = size.height * values[i] / mx;
+      final rect = RRect.fromRectAndRadius(Rect.fromLTWH(size.width - (i + 1) * w + w * 0.2, size.height - h, w * 0.6, h), const Radius.circular(6));
+      canvas.drawRRect(rect, Paint()..color = i == highlight ? C.gold : C.emerald.withValues(alpha: 0.55));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant BarsPainter old) => old.values.join(',') != values.join(',') || old.highlight != highlight;
+}
+
+class ChartsScreen extends StatefulWidget {
+  final _HomeShellState shell;
+  const ChartsScreen({super.key, required this.shell});
+  @override
+  State<ChartsScreen> createState() => _ChartsScreenState();
+}
+
+class _ChartsScreenState extends State<ChartsScreen> {
+  late String mk = widget.shell.month;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = widget.shell.d;
+    final s = d.combinedSummary(mk);
+    final prev = d.combinedSummary(addMonths(mk, -1));
+    final cats = s.byCategory.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    final top = cats.take(7).toList();
+    final rest = cats.skip(7).fold<int>(0, (x, e) => x + e.value);
+    final pieL = [for (final e in top) e.key, if (rest > 0) 'باقي البنود'];
+    final pieV = [for (final e in top) e.value, if (rest > 0) rest];
+    final months = [for (var i = 5; i >= 0; i--) addMonths(mk, -i)];
+    final mv = [for (final m in months) d.combinedSummary(m).totalSpend];
+    final groups = {...s.byGroup.keys, ...prev.byGroup.keys}.toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('رسوم الصرف')),
+      body: ListView(padding: const EdgeInsets.fromLTRB(16, 6, 16, 40), children: [
+        MonthSwitcher(month: mk, onChanged: (m) => setState(() => mk = m)),
+        const Text('صرفك بس (مصروفات + فواتير + سحب) — الأمانات والتحويش والجمعيات والتحويلات مش داخلة.',
+            style: TextStyle(color: C.muted, fontSize: 12)),
+        const SectionTitle('الصرف حسب البند'),
+        if (pieV.isEmpty)
+          const Padding(padding: EdgeInsets.all(20), child: Text('مفيش صرف الشهر ده', textAlign: TextAlign.center, style: TextStyle(color: C.muted)))
+        else ...[
+          SizedBox(height: 200, child: CustomPaint(painter: PiePainter(pieV), child: const SizedBox.expand())),
+          const SizedBox(height: 10),
+          for (var i = 0; i < pieL.length; i++)
+            Row(children: [
+              Container(width: 12, height: 12, decoration: BoxDecoration(color: kChartColors[i % kChartColors.length], borderRadius: BorderRadius.circular(3))),
+              const SizedBox(width: 8),
+              Expanded(child: Text(pieL[i], style: const TextStyle(fontSize: 13))),
+              Text('${egp(pieV[i])} • ${(pieV[i] * 100 / max(1, s.totalSpend)).round()}%', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+            ]),
+        ],
+        const SectionTitle('الشهر ده والشهر اللي فات'),
+        planCard(
+          color: C.gold,
+          child: Column(children: [
+            kv('${monthLabel(mk)}', egp(s.totalSpend), c: C.gold, bold: true),
+            kv('${monthLabel(addMonths(mk, -1))}', egp(prev.totalSpend)),
+            kv('الفرق', '${s.totalSpend >= prev.totalSpend ? '+' : '-'}${egp((s.totalSpend - prev.totalSpend).abs())}',
+                c: s.totalSpend > prev.totalSpend ? C.red : C.emerald, bold: true),
+            const Divider(),
+            for (final g in groups)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  Text(g, style: const TextStyle(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 2),
+                  progressBar((s.byGroup[g] ?? 0) / max(1, max(s.byGroup[g] ?? 0, prev.byGroup[g] ?? 0)), C.gold),
+                  const SizedBox(height: 2),
+                  progressBar((prev.byGroup[g] ?? 0) / max(1, max(s.byGroup[g] ?? 0, prev.byGroup[g] ?? 0)), C.emerald.withValues(alpha: 0.6)),
+                  Text('ده: ${egp(s.byGroup[g] ?? 0)} • اللي فات: ${egp(prev.byGroup[g] ?? 0)}', style: const TextStyle(color: C.muted, fontSize: 12)),
+                ]),
+              ),
+          ]),
+        ),
+        const SectionTitle('آخر 6 شهور'),
+        SizedBox(height: 150, child: CustomPaint(painter: BarsPainter(mv, 5), child: const SizedBox.expand())),
+        Row(children: [
+          for (var i = 0; i < months.length; i++)
+            Expanded(
+                child: Column(children: [
+              Text(arabicMonths[monthFirst(months[i]).month - 1], textAlign: TextAlign.center, style: const TextStyle(fontSize: 10.5, color: C.muted)),
+              Text(money(mv[i]), textAlign: TextAlign.center, style: const TextStyle(fontSize: 10.5)),
+            ])),
+        ]),
+      ]),
+    );
+  }
+}
+
 class BillDialog extends StatefulWidget {
   final Bill? bill;
   final List<String> names;
-  const BillDialog({super.key, this.bill, this.names = kDefaultBillNames});
+  final MoneyData? data; // v9: عشان «الفاتورة دي بتاعة مين»
+  final String presetOwner;
+  const BillDialog({super.key, this.bill, this.names = kDefaultBillNames, this.data, this.presetOwner = ''});
   @override
   State<BillDialog> createState() => _BillDialogState();
 }
@@ -7183,6 +9524,38 @@ class _BillDialogState extends State<BillDialog> {
   late String kind = widget.bill?.kind ?? 'بيت';
   late int day = widget.bill?.dueDay ?? 1;
   late bool active = widget.bill?.active ?? true;
+  late String owner = widget.bill?.ownerId ?? widget.presetOwner;
+
+  Widget ownerPicker() {
+    final d = widget.data;
+    if (d == null) return const SizedBox.shrink();
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      const SizedBox(height: 10),
+      const Text('الفاتورة دي بتاعة مين؟', style: TextStyle(fontWeight: FontWeight.w700)),
+      const SizedBox(height: 4),
+      Wrap(spacing: 6, runSpacing: 6, children: [
+        ChoiceChip(label: const Text('بتاعتي'), selected: owner.isEmpty, onSelected: (_) => setState(() => owner = '')),
+        for (final p in d.trustPersons)
+          ChoiceChip(label: Text(p.name), selected: owner == p.id, onSelected: (_) => setState(() => owner = p.id)),
+        ActionChip(
+          avatar: const Icon(Icons.person_add_alt_1_rounded, size: 18),
+          label: const Text('حد تاني'),
+          onPressed: () async {
+            final n = await askText(context, 'اسم الشخص (الفاتورة بتتدفع من فلوسه)',
+                hint: 'من قايمة الناس أو اسم جديد — بيتحفظ');
+            if (n == null) return;
+            final p = d.addTrustPerson(n);
+            if (p != null) setState(() => owner = p.id);
+          },
+        ),
+      ]),
+      if (owner.isNotEmpty)
+        const Padding(
+          padding: EdgeInsets.only(top: 4),
+          child: Text('بتتدفع من أمانته ومش بتتحسب من صرفك', style: TextStyle(color: C.muted, fontSize: 11.5)),
+        ),
+    ]);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -7224,6 +9597,7 @@ class _BillDialogState extends State<BillDialog> {
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             decoration: const InputDecoration(labelText: 'المبلغ المعتاد (اختياري)', suffixText: 'جنيه'),
           ),
+          ownerPicker(),
           if (widget.bill != null)
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
@@ -7247,6 +9621,7 @@ class _BillDialogState extends State<BillDialog> {
                   dueDay: day,
                   usual: parseMoney(usual.text) ?? 0,
                   active: active,
+                  ownerId: owner,
                 ));
           },
           child: const Text('حفظ'),
@@ -7424,6 +9799,12 @@ class _MonthTabState extends State<MonthTab> {
           ]),
         ]),
       ),
+      const SizedBox(height: 8),
+      OutlinedButton.icon(
+        onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => ChartsScreen(shell: sh))),
+        icon: const Icon(Icons.pie_chart_rounded, color: C.gold),
+        label: const Text('الرسوم (حسب البند + مقارنة بالشهر اللي فات)'),
+      ),
       const SectionTitle('حسب التليفون'),
       _phoneRow(sh.viewOnly ? d.badgeName : '${d.badgeName} (ده)', own, C.gold),
       for (final m in imports)
@@ -7530,6 +9911,14 @@ class _MonthTabState extends State<MonthTab> {
             ListTile(dense: true, title: Text('اتحول لـ ${d.otherName} (مش صرف)'), trailing: Text(egp(own.toPhone), style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
           if (own.fromPhone > 0)
             ListTile(dense: true, title: Text('اتاستلم من ${d.otherName} (مش صرف)'), trailing: Text(egp(own.fromPhone), style: const TextStyle(color: C.emerald, fontWeight: FontWeight.w800))),
+          if (own.trustIn > 0)
+            ListTile(dense: true, title: const Text('فلوس أمانة اتاستلمت (مش دخل)'), trailing: Text(egp(own.trustIn), style: const TextStyle(color: C.mine, fontWeight: FontWeight.w800))),
+          if (own.trustPay > 0)
+            ListTile(dense: true, title: const Text('اتدفع من الأمانات (مش صرف)'), trailing: Text(egp(own.trustPay), style: const TextStyle(color: C.mine, fontWeight: FontWeight.w800))),
+          if (own.saved > 0 || own.unsaved > 0)
+            ListTile(dense: true, title: const Text('التحويش (مش صرف)'), trailing: Text(egp(own.saved - own.unsaved), style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
+          if (own.jamPaid > 0 || own.jamGot > 0)
+            ListTile(dense: true, title: const Text('الجمعيات: دفعت / قبضت'), trailing: Text('${money(own.jamPaid)} / ${money(own.jamGot)}', style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
         ]),
       ),
       const SizedBox(height: 16),
@@ -8118,6 +10507,62 @@ class _SettingsScreenState extends State<SettingsScreen> {
           },
           icon: const Icon(Icons.playlist_add_rounded),
           label: const Text('استلم القوايم من تليفون تاني'),
+        ),
+        const SectionTitle('التنبيهات'),
+        SwitchListTile(
+          title: const Text('نبّهني بمواعيد الدفع', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: const Text('الفواتير (بتاعتي وبتاعة الأمانات) والأقساط والجمعيات: يوم قبلها بالليل ويومها الصبح • '
+              'المتكرر يوم ميعاده • والميزانية لما تعدّي 80% و100%. ممكن تتأخر شوية (Android بيوفّر البطارية).',
+              style: TextStyle(color: C.muted, fontSize: 12)),
+          value: d.remindersOn,
+          onChanged: (v) async {
+            if (v) {
+              final ok = await Notifier.requestPermission();
+              if (!ok) {
+                if (mounted) toast(context, 'لازم تسمح بالإشعارات للتطبيق من إعدادات الموبايل', bad: true);
+                return;
+              }
+            }
+            d.remindersOn = v;
+            await save();
+            await Notifier.reschedule(d);
+            if (mounted) toast(context, v ? 'اتجدول ${d.reminderPlan(DateTime.now()).length} تنبيه' : 'التنبيهات اتقفلت');
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.install_mobile_rounded, color: C.emerald),
+          title: const Text('التحويلات اللي جاية تدخل فين؟'),
+          subtitle: Text(d.placeById(d.transferInPlaceId) == null ? 'اسألني كل مرة' : d.placeName(d.transferInPlaceId),
+              style: const TextStyle(color: C.muted)),
+          onTap: () async {
+            final r = await showModalBottomSheet<String>(
+              context: context,
+              builder: (c) => SafeArea(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  ListTile(title: const Text('اسألني كل مرة'), onTap: () => Navigator.pop(c, '')),
+                  for (final p in d.activePlaces) ListTile(leading: Icon(placeIcon(p.kind)), title: Text(p.name), onTap: () => Navigator.pop(c, p.id)),
+                ]),
+              ),
+            );
+            if (r == null) return;
+            d.transferInPlaceId = r;
+            await save();
+          },
+        ),
+        if (d.trIgnored.isNotEmpty)
+          ListTile(
+            leading: const Icon(Icons.restore_rounded, color: C.muted),
+            title: Text('رجّع التحويلات اللي اتجاهلت (${d.trIgnored.length})'),
+            onTap: () async {
+              d.trIgnored.clear();
+              await save();
+            },
+          ),
+        const ListTile(
+          leading: Icon(Icons.touch_app_rounded, color: C.gold),
+          title: Text('اختصار سريع من أيقونة التطبيق'),
+          subtitle: Text('دوس مطوّل على أيقونة A2R Money: «مصروف» أو «🎤 قول المصروف» — وتقدر تسحب الاختصار على الشاشة الرئيسية.',
+              style: TextStyle(color: C.muted, fontSize: 12)),
         ),
         const SectionTitle('التليفون ده'),
         ListTile(
