@@ -17,6 +17,8 @@ import 'package:archive/archive.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:speech_to_text/speech_recognition_error.dart';
 // v9: التنبيهات + صورة الإيصال + اختصارات أيقونة التطبيق
+// v10: مع إخفاء الأرصدة — مبالغ الإضافة/السحب/التحويل/الأمانات/التحويش والجمعيات كمان مخفية،
+//      وفتح مكان بالرقم السري بيفتح رصيده وعملياته هو بس (30 ثانية)
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/data/latest.dart' as tzdata;
 import 'package:timezone/timezone.dart' as tz;
@@ -332,6 +334,37 @@ bool isOut(String type) =>
     type == tTrustBack ||
     type == tSave ||
     type == tJamPay;
+
+/// v10: العمليات اللي مبلغها بيكشف رصيد أو فلوس داخلة/طالعة من مكان (مش صرف) — بتتخبى مع الأرصدة.
+/// الصرف (مصروف/فاتورة/سلفة/دفع من أمانة/قسط جمعية) بيفضل باين.
+bool isBalanceTxn(String type) =>
+    type == tAdd ||
+    type == tWithdraw ||
+    type == tTransfer ||
+    type == tToPhone ||
+    type == tFromPhone ||
+    type == tTrustIn ||
+    type == tTrustBack ||
+    type == tSave ||
+    type == tUnsave ||
+    type == tJamGet ||
+    type == tRepay;
+
+/// v10: الأماكن اللي العملية تخصها (للتحويل: المكانين)
+List<String> txnPlaces(Txn t) => [if (t.placeId.isNotEmpty) t.placeId, if (t.toPlaceId.isNotEmpty) t.toPlaceId];
+
+/// v10: الرقم ده باين؟ — [shownKey] الرقم اللي اتفتح، [shownPlace] المكان اللي اتفتح (رصيده وكل عملياته)
+bool maskIsShown({
+  required bool enabled,
+  required String shownKey,
+  required String shownPlace,
+  required String key,
+  List<String> places = const [],
+}) {
+  if (!enabled) return true;
+  if (key.isNotEmpty && key == shownKey) return true;
+  return shownPlace.isNotEmpty && places.contains(shownPlace);
+}
 
 const String kPlaceCash = 'cash';
 const String kPlaceBank = 'bank';
@@ -683,7 +716,7 @@ class ReminderItem {
 }
 
 String trustBalText(int bal) =>
-    bal < 0 ? 'ليا عنده ${egp(-bal)}' : (bal == 0 ? 'مفيش رصيد' : 'معايا من فلوسه ${egp(bal)}');
+    bal < 0 ? 'ليا عنده ${balanceGuard.text(-bal)}' : (bal == 0 ? 'مفيش رصيد' : 'معايا من فلوسه ${balanceGuard.text(bal)}');
 
 int stableId(String s) {
   var h = 0x811c9dc5;
@@ -2200,7 +2233,7 @@ class MoneyData {
     );
     upsert(t);
     learnPeer(j['fromPhoneName']);
-    return TransferResult(true, 'اتسجل ${egp(amt)} من «${j['fromPhoneName'] ?? otherName}» في ${placeName(placeId)}', txn: t);
+    return TransferResult(true, 'اتسجل ${balanceGuard.text(amt)} من «${j['fromPhoneName'] ?? otherName}» في ${placeName(placeId)}', txn: t);
   }
 
   /// مقارنة التحويلات في شهر (الاتجاهين): اللي حوّلته ← اللي التاني استلمه، واللي التاني حوّله ← اللي انا استلمته
@@ -3514,7 +3547,7 @@ Future<List<FoundFile>> listTransferFiles(MoneyData d) async {
         final amt = (j['amount'] as num?)?.toInt() ?? 0;
         final done = d.hasReceivedTransfer(id);
         out.add(FoundFile(e, when,
-            '${egp(amt)} • ${arDateShort('${j['date']}')}${done ? ' • اتسجل قبل كده' : ''}', j));
+            '${balanceGuard.text(amt)} • ${arDateShort('${j['date']}')}${done ? ' • اتسجل قبل كده' : ''}', j));
       }
     } catch (_) {}
   }
@@ -4043,10 +4076,12 @@ class BalanceGuard extends ChangeNotifier {
   MoneyData? data;
   Future<void> Function()? save;
   String _shown = ''; // الرقم الوحيد اللي باين دلوقتي
+  String _place = ''; // v10: المكان اللي اتفتح (رصيده + عملياته)
   Timer? _timer;
 
   bool get enabled => data?.hasPin ?? false;
-  bool isShown(String key) => !enabled || _shown == key;
+  bool isShown(String key, [List<String> places = const []]) =>
+      maskIsShown(enabled: enabled, shownKey: _shown, shownPlace: _place, key: key, places: places);
 
   void attach(MoneyData d, Future<void> Function() onSave) {
     if (!identical(data, d)) hideAll(notify: false);
@@ -4054,8 +4089,9 @@ class BalanceGuard extends ChangeNotifier {
     save = onSave;
   }
 
-  void reveal(String key) {
+  void reveal(String key, [List<String> places = const []]) {
     _shown = key;
+    _place = places.isEmpty ? '' : places.first;
     _timer?.cancel();
     _timer = Timer(const Duration(seconds: kRevealSeconds), () => hideAll());
     notifyListeners();
@@ -4064,13 +4100,20 @@ class BalanceGuard extends ChangeNotifier {
   void hideAll({bool notify = true}) {
     _timer?.cancel();
     _timer = null;
-    if (_shown.isEmpty) return;
+    if (_shown.isEmpty && _place.isEmpty) return;
     _shown = '';
+    _place = '';
     if (notify) notifyListeners();
   }
 
   /// نص فيه مبلغ رصيد (رسالة/تحذير): لو الإخفاء شغال ← نجوم
   String text(int v) => enabled ? '•••••• جنيه' : egp(v);
+
+  /// v10: نفس اللي فوق بس للأرقام من غير «جنيه»
+  String num(int v) => enabled ? '••••' : money(v);
+
+  /// v10: مبلغ عملية في رسالة/تأكيد: الصرف باين، الباقي نجوم لو الإخفاء شغال
+  String txn(Txn t) => isBalanceTxn(t.type) ? text(t.amount) : egp(t.amount);
 }
 
 final balanceGuard = BalanceGuard();
@@ -4088,8 +4131,8 @@ Future<bool> askPin(BuildContext context, {String title = 'اكتب الرقم �
   return r == true;
 }
 
-Future<void> revealWithPin(BuildContext context, String key) async {
-  if (await askPin(context)) balanceGuard.reveal(key);
+Future<void> revealWithPin(BuildContext context, String key, [List<String> places = const []]) async {
+  if (await askPin(context)) balanceGuard.reveal(key, places);
 }
 
 /// رقم رصيد: مخفي «••••••» لحد ما تدوس عليه وتكتب الرقم السري (بيبان هو بس)
@@ -4098,14 +4141,16 @@ class MaskedAmount extends StatelessWidget {
   final String text;
   final TextStyle? style;
   final bool showIcon;
-  const MaskedAmount({super.key, required this.keyId, required this.text, this.style, this.showIcon = true});
+  /// v10: الأماكن اللي الرقم ده تبعها — فتح المكان بيفتحه، والدوس عليه بيفتح المكان كله
+  final List<String> places;
+  const MaskedAmount({super.key, required this.keyId, required this.text, this.style, this.showIcon = true, this.places = const []});
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
       listenable: balanceGuard,
       builder: (context, _) {
-        if (balanceGuard.isShown(keyId)) {
+        if (balanceGuard.isShown(keyId, places)) {
           if (!balanceGuard.enabled) return Text(text, style: style);
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
@@ -4121,7 +4166,7 @@ class MaskedAmount extends StatelessWidget {
         }
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: () => revealWithPin(context, keyId),
+          onTap: () => revealWithPin(context, keyId, places),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
             Text('••••••', style: (style ?? const TextStyle()).copyWith(letterSpacing: 2)),
             if (showIcon) ...[
@@ -4536,6 +4581,7 @@ class PlaceField extends StatelessWidget {
                 const Text('الرصيد دلوقتي', style: TextStyle(fontSize: 10.5, color: C.muted)),
                 MaskedAmount(
                     keyId: 'field:${data.phoneId}:${p.id}',
+                    places: [p.id],
                     text: egp(bal),
                     style: TextStyle(fontWeight: FontWeight.w800, color: bal < 0 ? C.red : C.emerald)),
               ]),
@@ -4578,6 +4624,7 @@ Future<String?> pickPlace(BuildContext context, MoneyData d, {required String ti
                       final b = d.balanceOf(p.id, excludeTxnId: replacingTxnId);
                       return MaskedAmount(
                           keyId: 'pick:${d.phoneId}:${p.id}',
+                          places: [p.id],
                           text: egp(b),
                           style: TextStyle(fontWeight: FontWeight.w800, color: b < 0 ? C.red : C.emerald));
                     }),
@@ -4743,10 +4790,13 @@ class TxnTile extends StatelessWidget {
                 ]),
               ),
               const SizedBox(width: 8),
-              Text(
-                t.type == tTransfer ? money(t.amount) : (inc ? '+${money(t.amount)}' : '-${money(t.amount)}'),
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: t.type == tTransfer ? C.blue : (inc ? C.emerald : C.text)),
-              ),
+              Builder(builder: (context) {
+                final txt = t.type == tTransfer ? money(t.amount) : (inc ? '+${money(t.amount)}' : '-${money(t.amount)}');
+                final st = TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: t.type == tTransfer ? C.blue : (inc ? C.emerald : C.text));
+                // v10: إضافة/سحب/تحويل/أمانة/تحويش… مخفية لحد ما تفتح مكانها بالرقم السري
+                if (!isBalanceTxn(t.type)) return Text(txt, style: st);
+                return MaskedAmount(keyId: 'txn:${t.id}', places: txnPlaces(t), text: txt, showIcon: false, style: st);
+              }),
             ]),
           ),
         ),
@@ -6211,11 +6261,11 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       final bal = d.trustBalance(trustPid, excludeTxnId: widget.existing?.id);
       if (type == tTrustIn) {
         info = bal < 0
-            ? 'ليك عنده ${egp(-bal)} — الفلوس دي بتغطيها الأول${amt > 0 ? '، والباقي ${egp(max(0, amt + bal))} رصيد' : ''}'
-            : 'رصيده معاك دلوقتي ${egp(bal)}';
+            ? 'ليك عنده ${balanceGuard.text(-bal)} — الفلوس دي بتغطيها الأول${amt > 0 ? '، والباقي ${balanceGuard.text(max(0, amt + bal))} رصيد' : ''}'
+            : 'رصيده معاك دلوقتي ${balanceGuard.text(bal)}';
       } else {
         final after = bal - amt;
-        info = '${trustBalText(bal)}${amt > 0 ? (after < 0 ? ' • بعد الدفع: ليك عنده ${egp(-after)} (بتتسجل كاملة عادي)' : ' • بعد الدفع: ${egp(after)}') : ''}';
+        info = '${trustBalText(bal)}${amt > 0 ? (after < 0 ? ' • بعد الدفع: ليك عنده ${balanceGuard.text(-after)} (بتتسجل كاملة عادي)' : ' • بعد الدفع: ${balanceGuard.text(after)}') : ''}';
       }
     }
     final mineOk = isBillType && canBeMine;
@@ -6454,7 +6504,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               icon: const Icon(Icons.delete_outline_rounded, color: C.red),
               onPressed: () async {
                 final ok = await confirmDialog(context, 'مسح العملية؟',
-                    '${kTypeLabels[type]} ${egp(widget.existing!.amount)}\nالرصيد هيرجع زي ما كان.',
+                    '${kTypeLabels[type]} ${balanceGuard.txn(widget.existing!)}\nالرصيد هيرجع زي ما كان.',
                     yes: 'امسح', danger: true);
                 if (ok && context.mounted) Navigator.pop(context, const TxnFormResult(deleted: true));
               },
@@ -7071,7 +7121,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
         final t = r.saved!;
         toast(context,
             balanceGuard.enabled
-                ? '${kTypeLabels[t.type]} ${egp(t.amount)} • ${d.placeName(t.placeId)}'
+                ? '${kTypeLabels[t.type]} ${balanceGuard.txn(t)} • ${d.placeName(t.placeId)}'
                 : '${kTypeLabels[t.type]} ${egp(t.amount)} • ${d.placeName(t.placeId)} دلوقتي ${egp(d.balanceOf(t.placeId))}');
         // v9: «حوّل» ← المشاركة على طول (من غير سؤال). وتقدر تبعته تاني من العملية نفسها.
         if (t.type == tToPhone && existing == null) await sendTransfer(t);
@@ -7229,7 +7279,13 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
           child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 18, 16, 16),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Text('${kTypeLabels[t.type] ?? t.type} • ${egp(t.amount)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+            if (!isBalanceTxn(t.type))
+              Text('${kTypeLabels[t.type] ?? t.type} • ${egp(t.amount)}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800))
+            else
+              Row(children: [
+                Text('${kTypeLabels[t.type] ?? t.type} • ', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                MaskedAmount(keyId: 'txn:${t.id}', places: txnPlaces(t), text: egp(t.amount), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+              ]),
             const SizedBox(height: 8),
             Text('التاريخ: ${arDateShort(t.date)}', style: const TextStyle(color: C.muted)),
             if (t.placeId.isNotEmpty) Text('المكان: ${v.placeName(t.placeId)}', style: const TextStyle(color: C.muted)),
@@ -7423,8 +7479,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       final same = await confirmDialog(
           context,
           'ده نفس اللي سجلته بإيدك؟',
-          'جالك تحويل ${egp(amt)} من $from يوم ${arDateShort('${j['date']}')}.\n'
-              'وانت مسجّل بإيدك «إضافة رصيد» ${egp(m.amount)} في ${d.placeName(m.placeId)} يوم ${arDateShort(m.date)} (من التليفون التاني).\n\n'
+          'جالك تحويل ${balanceGuard.text(amt)} من $from يوم ${arDateShort('${j['date']}')}.\n'
+              'وانت مسجّل بإيدك «إضافة رصيد» ${balanceGuard.text(m.amount)} في ${d.placeName(m.placeId)} يوم ${arDateShort(m.date)} (من التليفون التاني).\n\n'
               'آه = نفس الفلوس (مش هتتسجل مرتين) • لأ = سجّل التحويل كمان',
           yes: 'آه ده هو',
           no: 'لأ، سجّله');
@@ -7437,11 +7493,11 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     if (!mounted) return 0;
     String? pid = d.placeById(d.transferInPlaceId) != null ? d.transferInPlaceId : null;
     if (pid == null) {
-      pid = await pickPlace(context, d, title: 'تحويل ${egp(amt)} من $from — هيدخل فين؟');
+      pid = await pickPlace(context, d, title: 'تحويل ${balanceGuard.text(amt)} من $from — هيدخل فين؟');
       if (pid == null) {
         if (!mounted) return 0;
         final ign = await confirmDialog(context, 'تسيبه للمرة الجاية؟',
-            'تحويل ${egp(amt)} من $from يوم ${arDateShort('${j['date']}')}.\nلو اتسجل قبل كده بطريقة تانية تقدر تتجاهله خالص.',
+            'تحويل ${balanceGuard.text(amt)} من $from يوم ${arDateShort('${j['date']}')}.\nلو اتسجل قبل كده بطريقة تانية تقدر تتجاهله خالص.',
             yes: 'تجاهله خالص', no: 'سيبه للمرة الجاية', danger: true);
         if (ign) {
           d.trIgnored.add('${j['id']}');
@@ -7522,7 +7578,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   Future<void> deleteTxn(Txn t) async {
     if (blockedInView()) return;
-    final ok = await confirmDialog(context, 'مسح العملية؟', '${kTypeLabels[t.type]} ${egp(t.amount)} • ${arDateShort(t.date)}',
+    final ok = await confirmDialog(context, 'مسح العملية؟', '${kTypeLabels[t.type]} ${balanceGuard.txn(t)} • ${arDateShort(t.date)}',
         yes: 'امسح', danger: true);
     if (!ok) return;
     d.removeTxn(t.id);
@@ -7733,7 +7789,7 @@ class HomeTab extends StatelessWidget {
           Row(children: [
             Expanded(child: _mini('صرف ${arabicMonths[DateTime.now().month - 1]}', egp(s.totalSpend), C.red)),
             const SizedBox(width: 10),
-            Expanded(child: _mini('اتضاف الشهر ده', egp(s.added), C.emerald)),
+            Expanded(child: _mini('اتضاف الشهر ده', egp(s.added), C.emerald, maskKey: '${shell.viewKey}added')),
           ]),
         ]),
       ),
@@ -7816,7 +7872,7 @@ class HomeTab extends StatelessWidget {
     ]);
   }
 
-  Widget _mini(String l, String v, Color c) => Container(
+  Widget _mini(String l, String v, Color c, {String? maskKey}) => Container(
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(14)),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -7824,7 +7880,9 @@ class HomeTab extends StatelessWidget {
           FittedBox(
               fit: BoxFit.scaleDown,
               alignment: AlignmentDirectional.centerStart,
-              child: Text(v, style: TextStyle(fontWeight: FontWeight.w900, color: c, fontSize: 16))),
+              child: maskKey == null
+                  ? Text(v, style: TextStyle(fontWeight: FontWeight.w900, color: c, fontSize: 16))
+                  : MaskedAmount(keyId: maskKey, text: v, showIcon: false, style: TextStyle(fontWeight: FontWeight.w900, color: c, fontSize: 16))),
         ]),
       );
 
@@ -7855,6 +7913,7 @@ class HomeTab extends StatelessWidget {
             alignment: AlignmentDirectional.centerStart,
             child: MaskedAmount(
                 keyId: '${shell.viewKey}place:${p.id}',
+                places: [p.id],
                 text: money(b),
                 showIcon: false,
                 style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: b < 0 ? C.red : C.text)),
@@ -7909,9 +7968,18 @@ class _PlaceDetailsScreenState extends State<PlaceDetailsScreen> {
             const Text('الرصيد', style: TextStyle(color: C.muted)),
             MaskedAmount(
                 keyId: '${widget.shell.viewKey}details:${p.id}',
+                places: [p.id],
                 text: egp(b),
                 style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: b < 0 ? C.red : C.gold)),
-            Text('رصيد البداية: ${balanceGuard.text(p.opening)}', style: const TextStyle(color: C.muted, fontSize: 12)),
+            Row(mainAxisSize: MainAxisSize.min, children: [
+              const Text('رصيد البداية: ', style: TextStyle(color: C.muted, fontSize: 12)),
+              MaskedAmount(
+                  keyId: '${widget.shell.viewKey}details:${p.id}',
+                  places: [p.id],
+                  text: egp(p.opening),
+                  showIcon: false,
+                  style: const TextStyle(color: C.muted, fontSize: 12)),
+            ]),
           ]),
         ),
         const SizedBox(height: 12),
@@ -8506,12 +8574,22 @@ Widget planCard({required Color color, required Widget child, VoidCallback? onTa
       ),
     );
 
-Widget kv(String k, String v, {Color c = C.text, bool bold = false}) => Padding(
+Widget kv(String k, String v, {Color c = C.text, bool bold = false, String? maskKey, List<String> places = const []}) => Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(children: [
         Expanded(child: Text(k, style: const TextStyle(color: C.muted, fontSize: 13))),
         const SizedBox(width: 8),
-        Flexible(child: Text(v, textAlign: TextAlign.end, style: TextStyle(color: c, fontWeight: bold ? FontWeight.w900 : FontWeight.w700))),
+        Flexible(
+            child: maskKey == null
+                ? Text(v, textAlign: TextAlign.end, style: TextStyle(color: c, fontWeight: bold ? FontWeight.w900 : FontWeight.w700))
+                : Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: MaskedAmount(
+                        keyId: maskKey,
+                        places: places,
+                        text: v,
+                        showIcon: false,
+                        style: TextStyle(color: c, fontWeight: bold ? FontWeight.w900 : FontWeight.w700)))),
       ]),
     );
 
@@ -8699,7 +8777,7 @@ class HomePlanCards extends StatelessWidget {
                 final left = d.trustBillsLeft(p.id, mk).length;
                 return kv('${p.name}${left > 0 ? ' • فاضل $left فاتورة' : ''}',
                     tm.owesMe > 0 ? 'ليا عنده ${egp(tm.owesMe)}' : 'الباقي ${egp(tm.remaining)}',
-                    c: tm.owesMe > 0 ? C.red : C.emerald, bold: true);
+                    c: tm.owesMe > 0 ? C.red : C.emerald, bold: true, maskKey: 'trust:${p.id}');
               }),
           ]),
         ),
@@ -8717,7 +8795,7 @@ Widget trustEndBox(BuildContext context, _HomeShellState shell, Person p, String
   final d = shell.own;
   final tm = d.trustMonth(p.id, mk);
   return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-    Text('فاضل ${egp(tm.remaining)} من فلوس ${p.name} (${monthLabel(mk)})', style: const TextStyle(fontWeight: FontWeight.w800)),
+    Text('فاضل ${balanceGuard.text(tm.remaining)} من فلوس ${p.name} (${monthLabel(mk)})', style: const TextStyle(fontWeight: FontWeight.w800)),
     const Text('ترحّله للشهر الجاي ولا رجّعته له؟', style: TextStyle(color: C.muted, fontSize: 12)),
     const SizedBox(height: 6),
     Row(children: [
@@ -8900,15 +8978,15 @@ class _TrustScreenState extends State<TrustScreen> {
           ),
         ]),
         if (tm.opening != 0)
-          kv(tm.opening > 0 ? 'مترحّل من اللي فات' : 'ليا عنده من اللي فات', egp(tm.opening.abs()), c: tm.opening > 0 ? C.text : C.red),
-        kv('استلمت منه', egp(tm.received), c: C.emerald),
-        kv('دفعتله', egp(tm.paid)),
-        if (tm.returned > 0) kv('رجّعتله', egp(tm.returned)),
+          kv(tm.opening > 0 ? 'مترحّل من اللي فات' : 'ليا عنده من اللي فات', egp(tm.opening.abs()), c: tm.opening > 0 ? C.text : C.red, maskKey: 'trust:${p.id}'),
+        kv('استلمت منه', egp(tm.received), c: C.emerald, maskKey: 'trust:${p.id}'),
+        kv('دفعتله', egp(tm.paid), maskKey: 'trust:${p.id}'),
+        if (tm.returned > 0) kv('رجّعتله', egp(tm.returned), maskKey: 'trust:${p.id}'),
         const Divider(height: 12),
         if (tm.owesMe > 0)
-          kv('ليا عنده', egp(tm.owesMe), c: C.red, bold: true)
+          kv('ليا عنده', egp(tm.owesMe), c: C.red, bold: true, maskKey: 'trust:${p.id}')
         else
-          kv('الباقي معايا من فلوسه', egp(tm.remaining), c: C.emerald, bold: true),
+          kv('الباقي معايا من فلوسه', egp(tm.remaining), c: C.emerald, bold: true, maskKey: 'trust:${p.id}'),
         if (left.isNotEmpty) ...[
           const SizedBox(height: 6),
           const Text('فواتير فاضلة الشهر ده', style: TextStyle(color: C.gold, fontWeight: FontWeight.w800)),
@@ -8918,7 +8996,7 @@ class _TrustScreenState extends State<TrustScreen> {
             final need = left.fold<int>(0, (s, b) => s + b.usual);
             if (need <= 0) return const SizedBox.shrink();
             final after = tm.closing - need;
-            return Text(after < 0 ? 'لو اتدفعوا كلهم: ليا عنده ${egp(-after)}' : 'لو اتدفعوا كلهم: يفضل ${egp(after)}',
+            return Text(after < 0 ? 'لو اتدفعوا كلهم: ليا عنده ${balanceGuard.text(-after)}' : 'لو اتدفعوا كلهم: يفضل ${balanceGuard.text(after)}',
                 style: TextStyle(color: after < 0 ? C.red : C.muted, fontSize: 12));
           }),
         ],
@@ -9104,7 +9182,8 @@ class _JamiyasScreenState extends State<JamiyasScreen> {
                   kv('القسط', '${egp(x.installment)} • يوم ${x.payDay}'),
                   kv('من ${monthLabel(x.startMonth)} لـ ${monthLabel(x.endMonth)}', ''),
                   kv('دوري', '${monthLabel(x.turnMonth)} • ${egp(x.payout)}', c: C.gold, bold: true),
-                  kv('قبضتها؟', got == null ? 'لسه' : '${egp(got.amount)} في ${d.placeName(got.placeId)}', c: got == null ? C.muted : C.emerald),
+                  kv('قبضتها؟', got == null ? 'لسه' : '${egp(got.amount)} في ${d.placeName(got.placeId)}', c: got == null ? C.muted : C.emerald,
+                      maskKey: got == null ? null : 'txn:${got.id}', places: got == null ? const [] : txnPlaces(got)),
                   const SizedBox(height: 6),
                   Row(children: [
                     if (x.covers(mk))
@@ -9191,8 +9270,8 @@ class _GoalsScreenState extends State<GoalsScreen> {
                   Text(g.name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900)),
                   const SizedBox(height: 4),
                   if (g.target > 0) progressBar(sv / g.target, C.emerald),
-                  kv('اتحوّش', egp(sv), c: C.emerald, bold: true),
-                  if (g.target > 0) kv('المطلوب', '${egp(g.target)} • فاضل ${egp(max(0, g.target - sv))}'),
+                  kv('اتحوّش', egp(sv), c: C.emerald, bold: true, maskKey: 'goal:${g.id}'),
+                  if (g.target > 0) kv('المطلوب', '${egp(g.target)} • فاضل ${egp(max(0, g.target - sv))}', maskKey: 'goal:${g.id}'),
                   const SizedBox(height: 6),
                   Row(children: [
                     Expanded(child: FilledButton(onPressed: () => move(g, tSave), child: const Text('حوّش'))),
@@ -9755,7 +9834,7 @@ class _MonthTabState extends State<MonthTab> {
           Icon(ic, color: c, size: 20),
           const SizedBox(width: 8),
           Expanded(child: Text(label, style: const TextStyle(fontWeight: FontWeight.w700))),
-          Text(egp(v), style: TextStyle(fontWeight: FontWeight.w900, color: c)),
+          MaskedAmount(keyId: 'report:tr', text: egp(v), showIcon: false, style: TextStyle(fontWeight: FontWeight.w900, color: c)),
         ]),
       );
 
@@ -9855,14 +9934,14 @@ class _MonthTabState extends State<MonthTab> {
                 _trRow(Icons.send_to_mobile_rounded, 'انا حوّلت لـ ${d.otherName}', tc.sent, C.blue),
                 if (tc.hasOther) _trRow(Icons.install_mobile_rounded, '${d.otherName} استلم', tc.received, C.emerald),
                 if (tc.hasOther && tc.sent != tc.received)
-                  _trWarn('فرق ${egp((tc.sent - tc.received).abs())} — غالباً في تحويل لسه ماتسجلش عند ${d.otherName} (أو اتسجل في شهر تاني).'),
+                  _trWarn('فرق ${balanceGuard.text((tc.sent - tc.received).abs())} — غالباً في تحويل لسه ماتسجلش عند ${d.otherName} (أو اتسجل في شهر تاني).'),
               ],
               if (tc.otherSent > 0 || tc.ownReceived > 0) ...[
                 if (tc.sent > 0 || tc.received > 0) const Divider(height: 14),
                 if (tc.hasOther) _trRow(Icons.send_to_mobile_rounded, '${d.otherName} حوّل ليّا', tc.otherSent, C.blue),
                 _trRow(Icons.install_mobile_rounded, 'انا استلمت', tc.ownReceived, C.emerald),
                 if (tc.hasOther && tc.otherSent != tc.ownReceived)
-                  _trWarn('فرق ${egp((tc.otherSent - tc.ownReceived).abs())} — دوس «تحديث» أو «استلم تحويل» عشان تسجّل اللي ناقص.'),
+                  _trWarn('فرق ${balanceGuard.text((tc.otherSent - tc.ownReceived).abs())} — دوس «تحديث» أو «استلم تحويل» عشان تسجّل اللي ناقص.'),
               ],
               const SizedBox(height: 6),
               const Text('التحويلات دي مش بتتحسب صرف — صرف كل تليفون بيتحسب مرة واحدة من نسخته.',
@@ -9903,22 +9982,22 @@ class _MonthTabState extends State<MonthTab> {
       Container(
         decoration: BoxDecoration(color: C.card, borderRadius: BorderRadius.circular(18), border: Border.all(color: C.line)),
         child: Column(children: [
-          ListTile(dense: true, title: const Text('اتضاف رصيد'), trailing: Text(egp(all.added), style: const TextStyle(color: C.emerald, fontWeight: FontWeight.w800))),
-          ListTile(dense: true, title: const Text('سلف اتدفعت'), trailing: Text(egp(all.advancesGiven), style: const TextStyle(color: C.violet, fontWeight: FontWeight.w800))),
-          ListTile(dense: true, title: const Text('سلف رجعت'), trailing: Text(egp(all.advancesBack), style: const TextStyle(color: C.emerald, fontWeight: FontWeight.w800))),
-          ListTile(dense: true, title: const Text('تحويلات بين الأماكن (مش صرف)'), trailing: Text(egp(all.transfers), style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
+          ListTile(dense: true, title: const Text('اتضاف رصيد'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(all.added), showIcon: false, style: const TextStyle(color: C.emerald, fontWeight: FontWeight.w800))),
+          ListTile(dense: true, title: const Text('سلف اتدفعت'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(all.advancesGiven), showIcon: false, style: const TextStyle(color: C.violet, fontWeight: FontWeight.w800))),
+          ListTile(dense: true, title: const Text('سلف رجعت'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(all.advancesBack), showIcon: false, style: const TextStyle(color: C.emerald, fontWeight: FontWeight.w800))),
+          ListTile(dense: true, title: const Text('تحويلات بين الأماكن (مش صرف)'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(all.transfers), showIcon: false, style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
           if (own.toPhone > 0)
-            ListTile(dense: true, title: Text('اتحول لـ ${d.otherName} (مش صرف)'), trailing: Text(egp(own.toPhone), style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
+            ListTile(dense: true, title: Text('اتحول لـ ${d.otherName} (مش صرف)'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(own.toPhone), showIcon: false, style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
           if (own.fromPhone > 0)
-            ListTile(dense: true, title: Text('اتاستلم من ${d.otherName} (مش صرف)'), trailing: Text(egp(own.fromPhone), style: const TextStyle(color: C.emerald, fontWeight: FontWeight.w800))),
+            ListTile(dense: true, title: Text('اتاستلم من ${d.otherName} (مش صرف)'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(own.fromPhone), showIcon: false, style: const TextStyle(color: C.emerald, fontWeight: FontWeight.w800))),
           if (own.trustIn > 0)
-            ListTile(dense: true, title: const Text('فلوس أمانة اتاستلمت (مش دخل)'), trailing: Text(egp(own.trustIn), style: const TextStyle(color: C.mine, fontWeight: FontWeight.w800))),
+            ListTile(dense: true, title: const Text('فلوس أمانة اتاستلمت (مش دخل)'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(own.trustIn), showIcon: false, style: const TextStyle(color: C.mine, fontWeight: FontWeight.w800))),
           if (own.trustPay > 0)
-            ListTile(dense: true, title: const Text('اتدفع من الأمانات (مش صرف)'), trailing: Text(egp(own.trustPay), style: const TextStyle(color: C.mine, fontWeight: FontWeight.w800))),
+            ListTile(dense: true, title: const Text('اتدفع من الأمانات (مش صرف)'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(own.trustPay), showIcon: false, style: const TextStyle(color: C.mine, fontWeight: FontWeight.w800))),
           if (own.saved > 0 || own.unsaved > 0)
-            ListTile(dense: true, title: const Text('التحويش (مش صرف)'), trailing: Text(egp(own.saved - own.unsaved), style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
+            ListTile(dense: true, title: const Text('التحويش (مش صرف)'), trailing: MaskedAmount(keyId: 'report:flow', text: egp(own.saved - own.unsaved), showIcon: false, style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
           if (own.jamPaid > 0 || own.jamGot > 0)
-            ListTile(dense: true, title: const Text('الجمعيات: دفعت / قبضت'), trailing: Text('${money(own.jamPaid)} / ${money(own.jamGot)}', style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
+            ListTile(dense: true, title: const Text('الجمعيات: دفعت / قبضت'), trailing: MaskedAmount(keyId: 'report:flow', text: '${money(own.jamPaid)} / ${money(own.jamGot)}', showIcon: false, style: const TextStyle(color: C.blue, fontWeight: FontWeight.w800))),
         ]),
       ),
       const SizedBox(height: 16),
