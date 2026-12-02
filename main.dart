@@ -1165,6 +1165,9 @@ class MoneyData {
   /// آخر الشهر: «شخص|شهر» ← carry (يترحّل) أو back (رجّعته)
   Map<String, String> trustEnd;
   bool remindersOn; // التنبيهات (على التليفون ده بس)
+  /// v12: فلوس المشتريات النهارده (يوم واحد بس — بتتصفّر لوحدها تاني يوم)
+  String shopDate;
+  int shopAmount;
   String transferInPlaceId; // المكان اللي التحويلات بتدخله على طول ('' = اسأل)
 
   MoneyData({
@@ -1204,6 +1207,8 @@ class MoneyData {
     List<String>? trustPeople,
     Map<String, String>? trustEnd,
     this.remindersOn = false,
+    this.shopDate = '',
+    this.shopAmount = 0,
     this.transferInPlaceId = '',
   })  : budgets = budgets ?? {},
         budgetSent = budgetSent ?? {},
@@ -1301,6 +1306,8 @@ class MoneyData {
         if (trustPeople.isNotEmpty) 'trustPeople': trustPeople,
         if (trustEnd.isNotEmpty) 'trustEnd': trustEnd,
         if (remindersOn) 'remindersOn': true,
+        if (shopAmount > 0 && shopDate.isNotEmpty) 'shopDate': shopDate,
+        if (shopAmount > 0 && shopDate.isNotEmpty) 'shopAmount': shopAmount,
         if (transferInPlaceId.isNotEmpty) 'transferInPlaceId': transferInPlaceId,
         if (trIgnored.isNotEmpty) 'trIgnored': trIgnored,
       };
@@ -1382,6 +1389,8 @@ class MoneyData {
       trustPeople: (j['trustPeople'] is List) ? [for (final e in j['trustPeople'] as List) '$e'] : null,
       trustEnd: (j['trustEnd'] is Map) ? (j['trustEnd'] as Map).map((k, v) => MapEntry('$k', '$v')) : null,
       remindersOn: j['remindersOn'] == true,
+      shopDate: '${j['shopDate'] ?? ''}',
+      shopAmount: _i(j['shopAmount']),
       transferInPlaceId: '${j['transferInPlaceId'] ?? ''}',
     )..trIgnored = (j['trIgnored'] is List) ? [for (final e in j['trIgnored'] as List) '$e'] : [];
   }
@@ -1498,7 +1507,7 @@ class MoneyData {
         t.remove('photo');
       }
     }
-    for (final k in ['budgetSent', 'remindersOn', 'transferInPlaceId', 'recurDone', 'trIgnored']) {
+    for (final k in ['budgetSent', 'remindersOn', 'transferInPlaceId', 'recurDone', 'trIgnored', 'shopDate', 'shopAmount']) {
       j.remove(k);
     }
     // v6: المصروفات اللي جاتلي من التليفون التاني واتسجلت (عشان يعرف إنها وصلت حتى لو مسحتها بعدين)
@@ -2173,6 +2182,26 @@ class MoneyData {
   }
 
   /// أول مرة: مفيش أرصدة ولا عمليات ← «ابدأ بأرصدتك»
+  // ---------- v12: فلوس المشتريات النهارده ----------
+  /// المبلغ اللي واخده للمشتريات النهارده (0 = مش متحدد)
+  int get shopToday => shopDate == isoDate(DateTime.now()) ? shopAmount : 0;
+  void setShopToday(int v) {
+    shopDate = v > 0 ? isoDate(DateTime.now()) : '';
+    shopAmount = v > 0 ? v : 0;
+  }
+
+  /// مصروفات النهارده (المصروفات بس) — [excludeTxnId] = العملية اللي بتتعدل
+  int spentToday({String? excludeTxnId}) {
+    final today = isoDate(DateTime.now());
+    var sum = 0;
+    for (final t in txns) {
+      if (t.type != tExpense || t.date != today) continue;
+      if (excludeTxnId != null && t.id == excludeTxnId) continue;
+      sum += t.amount;
+    }
+    return sum;
+  }
+
   bool get isEmptyStart => txns.isEmpty && places.every((p) => p.opening == 0);
 
   /// أرصدة البداية لكل الأماكن مرة واحدة (null = سيبه زي ما هو)
@@ -4079,12 +4108,18 @@ class BalanceGuard extends ChangeNotifier {
   String _place = ''; // v10: المكان اللي اتفتح (رصيده + عملياته)
   Timer? _timer;
 
+  /// v11: بعد ما الرقم السري يتكتب صح ← كل الأرصدة تفضل باينة لحد ما البرنامج يتقفل
+  /// (أو تدوس على رقم باين عشان تخبّيه بنفسك)
+  bool _open = false;
+  bool get isOpen => enabled && _open;
+
   bool get enabled => data?.hasPin ?? false;
   bool isShown(String key, [List<String> places = const []]) =>
+      (enabled && _open) ||
       maskIsShown(enabled: enabled, shownKey: _shown, shownPlace: _place, key: key, places: places);
 
   void attach(MoneyData d, Future<void> Function() onSave) {
-    if (!identical(data, d)) hideAll(notify: false);
+    if (!identical(data, d)) hideAll(notify: false, force: true);
     data = d;
     save = onSave;
   }
@@ -4093,14 +4128,18 @@ class BalanceGuard extends ChangeNotifier {
     _shown = key;
     _place = places.isEmpty ? '' : places.first;
     _timer?.cancel();
-    _timer = Timer(const Duration(seconds: kRevealSeconds), () => hideAll());
+    _timer = null;
+    _open = true; // v11: مفيش عدّاد — يفضل باين لحد ما البرنامج يتقفل
     notifyListeners();
   }
 
-  void hideAll({bool notify = true}) {
+  /// v11: التنقل والخروج للخلفية مابقوش بيخبّوا. [force] = تخبية فعلاً (دوسة على الرقم / تغيير الرقم السري).
+  void hideAll({bool notify = true, bool force = false}) {
+    if (_open && !force) return;
     _timer?.cancel();
     _timer = null;
-    if (_shown.isEmpty && _place.isEmpty) return;
+    if (_shown.isEmpty && _place.isEmpty && !_open) return;
+    _open = false;
     _shown = '';
     _place = '';
     if (notify) notifyListeners();
@@ -4154,7 +4193,7 @@ class MaskedAmount extends StatelessWidget {
           if (!balanceGuard.enabled) return Text(text, style: style);
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () => balanceGuard.hideAll(),
+            onTap: () => balanceGuard.hideAll(force: true),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               Text(text, style: style),
               if (showIcon) ...[
@@ -5313,45 +5352,68 @@ VoiceExpense parseVoiceExpense(
     curEnd = k;
   }
   close();
-  // المبالغ اللي بعد الصنف على طول بـ «بـ»: «عيش بعشرين وجبنة بخمسة وستين»
-  for (var s = 0; s < spans.length; s++) {
-    final sp = spans[s];
-    if (sp.$2 || !sp.$3) continue;
-    if (n[sp.$1.start].startsWith('و')) continue; // v8: «وبخمسة …» = بداية صنف جديد، مش تمن اللي قبله
+  // v12: ربط كل مبلغ بالصنف اللي جنبه — سواء المبلغ قبل الصنف أو بعده:
+  // «عيش بعشرين وجبنة بتلاتين» • «عشرين جنيه عيش وتلاتين جنيه جبنة» • «عيش 20 جنيه وجبنة 30 جنيه»
+  // • «20 عيش و 30 جبنة» • «لبن 25 بيض 60». القاعدة: «و» قبل المبلغ ← تبع الصنف اللي بعده؛
+  // «و» قبل الصنف اللي بعده ← المبلغ تبع اللي قبله؛ من غير «و» ← حسب ترتيب الجملة (أول حاجة اتقالت).
+  bool sep(int k) => n[k] == 'ب' || n[k] == 'بحوالي' || n[k] == 'و' || _vSkip.contains(n[k]);
+  int? segBefore(int at) {
     for (var g = segs.length - 1; g >= 0; g--) {
-      if (segs[g].end < sp.$1.start) {
-        // مفيش حاجة بينهم غير «بـ»
-        var ok = true;
-        for (var k = segs[g].end + 1; k < sp.$1.start; k++) {
-          if (!(n[k] == 'ب' || n[k] == 'بحوالي' || _vSkip.contains(n[k]))) ok = false;
+      if (segs[g].end < at) {
+        for (var k = segs[g].end + 1; k < at; k++) {
+          if (!sep(k)) return null;
         }
-        if (ok && !spanBySeg.containsKey(g)) spanBySeg[g] = s;
-        break;
+        return g;
       }
     }
+    return null;
   }
-  // v8: المبلغ قبل الصنف: «20 جنيه عيش و 20 جنيه جبنة» / «بعشرين جنيه عيش» / «ب 20 عيش»
-  // (بس لو المبلغ معاه «جنيه» أو «بـ» — «20 عيش» من غيرهم ممكن تبقى عدد). المبالغ اللي
-  // اتربطت بصنف قبلها (فوق) بتفضل زي ما هي؛ هنا بنربط الباقي بالصنف اللي بعده على طول.
-  final usedSpan = spanBySeg.values.toSet();
-  for (var s = 0; s < spans.length; s++) {
-    final sp = spans[s];
-    if (sp.$2 || usedSpan.contains(s)) continue;
+
+  int? segAfter(int at) {
+    for (var g = 0; g < segs.length; g++) {
+      if (segs[g].start >= at) {
+        for (var k = at; k < segs[g].start; k++) {
+          if (!sep(k)) return null;
+        }
+        return g;
+      }
+    }
+    return null;
+  }
+
+  bool wawBetween(int from, int to) {
+    for (var k = from; k < to; k++) {
+      if (n[k] == 'و') return true;
+    }
+    return false;
+  }
+
+  final priced = [for (var s = 0; s < spans.length; s++) if (!spans[s].$2) s];
+  final amountFirst = priced.isNotEmpty && segs.isNotEmpty && spans[priced.first].$1.start < segs.first.start;
+  for (final s in priced) {
+    final sp = spans[s].$1;
     var withCur = false;
-    for (var k = sp.$1.start; k < sp.$1.end; k++) {
+    for (var k = sp.start; k < sp.end; k++) {
       if (_vCurrency.contains(n[k])) withCur = true;
     }
-    if (!withCur && !sp.$3) continue;
-    for (var g = 0; g < segs.length; g++) {
-      if (segs[g].start >= sp.$1.end) {
-        var ok = true;
-        for (var k = sp.$1.end; k < segs[g].start; k++) {
-          if (!_vSkip.contains(n[k])) ok = false;
-        }
-        if (ok && !spanBySeg.containsKey(g)) {
-          spanBySeg[g] = s;
-          usedSpan.add(s);
-        }
+    // رقم لوحده من غير «جنيه» ولا «بـ» ← يتربط بس لو في كذا مبلغ (عشان «2 عيش» ممكن تبقى عدد)
+    if (!withCur && !spans[s].$3 && priced.length < 2) continue;
+    final before = segBefore(sp.start), after = segAfter(sp.end);
+    final leadW = n[sp.start].startsWith('و') || (sp.start > 0 && n[sp.start - 1] == 'و');
+    final nextW = after != null &&
+        (wawBetween(sp.end, segs[after].start) ||
+            (n[segs[after].start].startsWith('و') && !_vKeepWaw.contains(_vKey(n[segs[after].start]))));
+    final order = <int?>[];
+    if (leadW) {
+      order.addAll([after, before]);
+    } else if (nextW) {
+      order.addAll([before, after]);
+    } else {
+      order.addAll(amountFirst ? [after, before] : [before, after]);
+    }
+    for (final g in order) {
+      if (g != null && !spanBySeg.containsKey(g)) {
+        spanBySeg[g] = s;
         break;
       }
     }
@@ -6284,6 +6346,92 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
     ]);
   }
 
+  // ---------- v12: فلوس المشتريات النهارده (فوق «سجّل» على طول) ----------
+  Future<void> editShop() async {
+    final cur = d.shopToday;
+    final ctl = TextEditingController(text: cur > 0 ? money(cur).replaceAll(',', '') : '');
+    final r = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('فلوس المشتريات النهارده', style: TextStyle(fontWeight: FontWeight.w800)),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          TextField(
+            controller: ctl,
+            autofocus: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            decoration: const InputDecoration(labelText: 'واخد كام تشتري بيهم؟', suffixText: 'جنيه'),
+            onSubmitted: (_) => Navigator.pop(c, ctl.text),
+          ),
+          const SizedBox(height: 6),
+          const Text('بيتحسب عليه مصروفات النهارده بس، وبيتصفّر لوحده بكرة. مش بيغيّر أي رصيد.',
+              style: TextStyle(color: C.muted, fontSize: 12)),
+        ]),
+        actions: [
+          if (cur > 0) TextButton(onPressed: () => Navigator.pop(c, '0'), child: const Text('شيله', style: TextStyle(color: C.red))),
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(c, ctl.text), child: const Text('حفظ')),
+        ],
+      ),
+    );
+    if (r == null || !mounted) return;
+    final v = r.trim() == '0' ? 0 : parseMoney(r);
+    if (v == null) {
+      toast(context, 'الرقم مش مفهوم', bad: true);
+      return;
+    }
+    setState(() => d.setShopToday(v));
+    await Store.save(d);
+  }
+
+  Widget shopBox() {
+    if (isoDate(date) != isoDate(DateTime.now())) return const SizedBox.shrink();
+    final have = d.shopToday;
+    if (have <= 0) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: TextButton.icon(
+          onPressed: editShop,
+          icon: const Icon(Icons.shopping_bag_outlined, size: 18),
+          label: const Text('واخد فلوس للمشتريات النهارده؟ اكتب المبلغ'),
+        ),
+      );
+    }
+    final before = d.spentToday(excludeTxnId: widget.existing?.id);
+    final now = parseMoney(amountCtl.text) ?? 0;
+    final spent = before + (now > 0 ? now : 0);
+    final left = have - spent;
+    final c = left < 0 ? C.red : (left == 0 ? C.emerald : C.gold);
+    final status = left > 0
+        ? 'فاضل معاك ${egp(left)}'
+        : left == 0
+            ? 'مظبوط بالظبط'
+            : 'صرفت زيادة ${egp(-left)}';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: editShop,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+              color: c.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(14), border: Border.all(color: c.withValues(alpha: 0.5))),
+          child: Row(children: [
+            Icon(Icons.shopping_bag_rounded, color: c, size: 22),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(status, style: TextStyle(fontWeight: FontWeight.w900, color: c, fontSize: 15)),
+                Text('واخد ${egp(have)} • مصروفات النهارده ${egp(before)}${now > 0 ? ' + ده ${egp(now)}' : ''} = ${egp(spent)}',
+                    style: const TextStyle(color: C.muted, fontSize: 11.5)),
+              ]),
+            ),
+            const Icon(Icons.edit_rounded, size: 16, color: C.muted),
+          ]),
+        ),
+      ),
+    );
+  }
+
   // ---------- v9: صورة الإيصال ----------
   Future<void> addPhoto(ImageSource src) async {
     try {
@@ -6699,12 +6847,15 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       bottomNavigationBar: SafeArea(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
-          child: FilledButton.icon(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (type == tExpense && widget.forName == null) shopBox(),
+          FilledButton.icon(
             style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 16)),
             onPressed: save,
             icon: const Icon(Icons.check_rounded),
             label: Text(editing ? 'حفظ التعديل' : 'سجّل', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
           ),
+          ]),
         ),
       ),
     );
@@ -6902,12 +7053,20 @@ class BrandHeader extends StatelessWidget {
           border: Border.all(color: const Color(0xFFFFE39A), width: 2 * s),
         ),
         alignment: Alignment.center,
-        child: Text('ج', style: TextStyle(fontSize: 24 * s, fontWeight: FontWeight.w900, color: const Color(0xFF3A2A00))),
+        // v12: عملة ذهب جواها علامة الدولار
+        child: Container(
+          width: 34 * s,
+          height: 34 * s,
+          decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: const Color(0xFF7A5A00), width: 1.4 * s)),
+          alignment: Alignment.center,
+          child: Text('\$', style: TextStyle(fontSize: 22 * s, height: 1, fontWeight: FontWeight.w900, color: const Color(0xFF3A2A00))),
+        ),
       ),
       SizedBox(width: 10 * s),
       Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
         Text('A2R', style: TextStyle(fontSize: 26 * s, height: 1, fontWeight: FontWeight.w900, color: C.gold, letterSpacing: 1)),
         Text('MONEY', style: TextStyle(fontSize: 12 * s, height: 1.2, fontWeight: FontWeight.w800, color: C.emerald, letterSpacing: 4 * s)),
+        Text('v$kAppVersion', textDirection: TextDirection.ltr, style: TextStyle(fontSize: 10 * s + 1.5, height: 1.3, fontWeight: FontWeight.w600, color: C.muted)),
       ]),
     ]);
   }
@@ -10188,7 +10347,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final pin = await askNewPin(context);
       if (pin == null || !mounted) return;
       d.setPin(pin);
-      balanceGuard.hideAll();
+      balanceGuard.hideAll(force: true);
       await save();
       if (mounted) toast(context, 'الأرصدة بقت مخفية — دوس على أي رقم واكتب الرقم السري عشان يبان');
     } else {
@@ -10206,7 +10365,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final pin = await askNewPin(context);
     if (pin == null || !mounted) return;
     d.setPin(pin);
-    balanceGuard.hideAll();
+    balanceGuard.hideAll(force: true);
     await save();
     if (mounted) toast(context, 'اتغيّر الرقم السري');
   }
@@ -10222,7 +10381,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         danger: true);
     if (!ok) return;
     d.clearPin();
-    balanceGuard.hideAll();
+    balanceGuard.hideAll(force: true);
     await save();
     if (mounted) toast(context, 'اتلغى الإخفاء — تقدر تعمل رقم جديد من هنا');
   }
@@ -10669,7 +10828,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         SwitchListTile(
           secondary: const Icon(Icons.lock_rounded, color: C.gold),
           title: const Text('إخفاء الأرصدة برقم سري'),
-          subtitle: const Text('الأرصدة تبان «••••••» — دوس على رقم واكتب الرقم السري يبان هو بس (30 ثانية)',
+          subtitle: const Text('الأرصدة تبان «••••••» — دوس على أي رقم واكتب الرقم السري، والأرصدة تفضل باينة لحد ما تقفل البرنامج (أو تدوس على الرقم تخبّيه)',
               style: TextStyle(color: C.muted, fontSize: 12)),
           value: d.hasPin,
           onChanged: togglePin,
