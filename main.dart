@@ -4104,19 +4104,29 @@ void toast(BuildContext context, String m, {bool bad = false}) {
 class BalanceGuard extends ChangeNotifier {
   MoneyData? data;
   Future<void> Function()? save;
-  String _shown = ''; // الرقم الوحيد اللي باين دلوقتي
-  String _place = ''; // v10: المكان اللي اتفتح (رصيده + عملياته)
-  Timer? _timer;
 
-  /// v11: بعد ما الرقم السري يتكتب صح ← كل الأرصدة تفضل باينة لحد ما البرنامج يتقفل
-  /// (أو تدوس على رقم باين عشان تخبّيه بنفسك)
-  bool _open = false;
-  bool get isOpen => enabled && _open;
+  /// v12: كل مكان بيتفتح لوحده (رصيده + عملياته) ويفضل باين لحد ما البرنامج يتقفل،
+  /// أو لحد ما تدوس على رقم باين من المكان ده فيتخبّى هو بس. الأرقام اللي مش تبع مكان
+  /// (الإجمالي، «اتضاف الشهر ده»…) بتتفتح لوحدها بنفس الطريقة.
+  final Set<String> _keys = {};
+  final Set<String> _places = {};
+
+  /// التليفون اللي بتتفرج عليه ('' = التليفون ده) — عشان فتح «البنك» هنا مايفتحش «البنك» بتاع التاني
+  String _scope = '';
+  set scope(String v) {
+    if (v == _scope) return;
+    _scope = v;
+    notifyListeners();
+  }
+
+  String _pk(String place) => '$_scope|$place';
 
   bool get enabled => data?.hasPin ?? false;
-  bool isShown(String key, [List<String> places = const []]) =>
-      (enabled && _open) ||
-      maskIsShown(enabled: enabled, shownKey: _shown, shownPlace: _place, key: key, places: places);
+  bool isShown(String key, [List<String> places = const []]) {
+    if (!enabled) return true;
+    if (key.isNotEmpty && _keys.contains(key)) return true;
+    return places.any((p) => p.isNotEmpty && _places.contains(_pk(p)));
+  }
 
   void attach(MoneyData d, Future<void> Function() onSave) {
     if (!identical(data, d)) hideAll(notify: false, force: true);
@@ -4125,23 +4135,29 @@ class BalanceGuard extends ChangeNotifier {
   }
 
   void reveal(String key, [List<String> places = const []]) {
-    _shown = key;
-    _place = places.isEmpty ? '' : places.first;
-    _timer?.cancel();
-    _timer = null;
-    _open = true; // v11: مفيش عدّاد — يفضل باين لحد ما البرنامج يتقفل
+    if (places.isNotEmpty) {
+      _places.add(_pk(places.first));
+    } else if (key.isNotEmpty) {
+      _keys.add(key);
+    }
     notifyListeners();
   }
 
-  /// v11: التنقل والخروج للخلفية مابقوش بيخبّوا. [force] = تخبية فعلاً (دوسة على الرقم / تغيير الرقم السري).
+  /// دوسة على رقم باين ← يتخبّى المكان ده بس (أو الرقم ده لو مش تبع مكان)
+  void hideOne(String key, [List<String> places = const []]) {
+    _keys.remove(key);
+    for (final p in places) {
+      _places.remove(_pk(p));
+    }
+    notifyListeners();
+  }
+
+  /// التنقل والخروج للخلفية مابقوش بيخبّوا. [force] = تخبية كله (تغيير/إلغاء الرقم السري).
   void hideAll({bool notify = true, bool force = false}) {
-    if (_open && !force) return;
-    _timer?.cancel();
-    _timer = null;
-    if (_shown.isEmpty && _place.isEmpty && !_open) return;
-    _open = false;
-    _shown = '';
-    _place = '';
+    if (!force) return;
+    if (_keys.isEmpty && _places.isEmpty) return;
+    _keys.clear();
+    _places.clear();
     if (notify) notifyListeners();
   }
 
@@ -4193,7 +4209,7 @@ class MaskedAmount extends StatelessWidget {
           if (!balanceGuard.enabled) return Text(text, style: style);
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () => balanceGuard.hideAll(force: true),
+            onTap: () => balanceGuard.hideOne(keyId, places),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               Text(text, style: style),
               if (showIcon) ...[
@@ -7117,7 +7133,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
       toast(context, 'مفيش نسخة من التليفون ده — دوس تحديث', bad: true);
       return;
     }
-    balanceGuard.hideAll();
+    balanceGuard.scope = pid;
     setState(() {
       _view = v;
       _viewPid = pid;
@@ -7126,7 +7142,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
 
   void exitView() {
     if (!viewOnly) return;
-    balanceGuard.hideAll();
+    balanceGuard.scope = '';
     setState(() {
       _view = null;
       _viewPid = '';
@@ -10828,7 +10844,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         SwitchListTile(
           secondary: const Icon(Icons.lock_rounded, color: C.gold),
           title: const Text('إخفاء الأرصدة برقم سري'),
-          subtitle: const Text('الأرصدة تبان «••••••» — دوس على أي رقم واكتب الرقم السري، والأرصدة تفضل باينة لحد ما تقفل البرنامج (أو تدوس على الرقم تخبّيه)',
+          subtitle: const Text('الأرصدة تبان «••••••» — دوس على رصيد أي مكان واكتب الرقم السري: المكان ده بس يبان هو وعملياته ويفضل باين لحد ما تقفل البرنامج (أو تدوس عليه تخبّيه)',
               style: TextStyle(color: C.muted, fontSize: 12)),
           value: d.hasPin,
           onChanged: togglePin,
