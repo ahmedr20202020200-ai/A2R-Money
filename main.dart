@@ -190,6 +190,24 @@ String money(int p, {bool sign = false}) {
 String egp(int p, {bool sign = false}) => '${money(p, sign: sign)} جنيه';
 
 /// يقبل أرقام عربي (٠١٢) وفارسي والفاصلة «٫» أو «,».
+/// v18: سطور الملاحظات اللي فيها مبلغ — «٢٠ جبنه» أو «جبنه 20» → (جبنه، 2000)
+List<(String, int)> noteLines(String raw) {
+  final out = <(String, int)>[];
+  // الرقم اللي في آخر السطر الأول («2 كيلو طماطم 30» = 30)، وبعدين اللي في أوله
+  final rx = RegExp(r'^\s*(.*?)\s*[-:=]?\s*([0-9٠-٩۰-۹]+(?:[.,٫][0-9٠-٩۰-۹]+)?)\s*(?:(?:جنيه|جنية|ج)(?=\s|$))?\s*$|^\s*([0-9٠-٩۰-۹]+(?:[.,٫][0-9٠-٩۰-۹]+)?)\s*(?:(?:جنيه|جنية|ج)(?=\s|$))?\s*[-:=]?\s*(.*?)\s*$');
+  for (final line in raw.split(RegExp(r'[\n\r]+'))) {
+    if (line.trim().isEmpty) continue;
+    final m = rx.firstMatch(line);
+    if (m == null) continue;
+    final numS = m.group(2) ?? m.group(3);
+    final name = (m.group(2) != null ? m.group(1) : m.group(4) ?? '')!.trim();
+    final v = numS == null ? null : parseMoney(numS);
+    if (v == null || v <= 0) continue;
+    out.add((name, v));
+  }
+  return out;
+}
+
 int? parseMoney(String raw) {
   var s = raw.trim();
   const ar = '٠١٢٣٤٥٦٧٨٩';
@@ -1097,7 +1115,7 @@ MonthSummary summarize(
           ? t.group
           : t.type == tWithdraw
               ? 'سحب بدون بند'
-              : kGroupHome;
+              : 'من غير نوع';
       s.byGroup[g] = (s.byGroup[g] ?? 0) + t.amount;
       final cat = t.type == tBill
           ? 'فواتير • ${t.category.isEmpty ? 'فاتورة' : t.category}'
@@ -4738,7 +4756,9 @@ class TxnTile extends StatelessWidget {
   String title() {
     switch (t.type) {
       case tExpense:
-        return t.category.isEmpty ? 'مصروف ${t.group}' : t.category;
+        if (t.category.isNotEmpty) return t.category;
+        if (t.items.isNotEmpty) return t.items.take(3).map((x) => x.name).join(' • ');
+        return 'مصروف ${t.group}'.trim();
       case tBill:
         return 'فاتورة ${t.category}';
       case tWithdraw:
@@ -5305,7 +5325,9 @@ VoiceExpense parseVoiceExpense(
     final cur = _vCurrency.contains(next);
     final tot = _vTotalWords.contains(prev) || (i > 1 && _vTotalWords.contains(n[i - 2]) && prev == 'ب');
     final verb = _vPayVerbs.contains(prev);
-    if (num.words && !hasB && !cur && !tot && !verb) {
+    // v15: «عيش عشرين» — رقم بالكلام في آخر الجملة بعد صنف = المبلغ
+    final lastWord = end >= n.length && i > 0 && num.value >= 5 && !_vSkip.contains(n[i - 1]);
+    if (num.words && !hasB && !cur && !tot && !verb && !lastWord) {
       i = end; // رقم بالكلام من غير «بـ» ولا «جنيه» — غالبًا عدد مش فلوس
       continue;
     }
@@ -5455,6 +5477,10 @@ VoiceExpense parseVoiceExpense(
     }
     v.items.add(VoiceItem(name, a));
     if (v.items.length >= 12) break;
+  }
+  // v15: صنف واحد ومبلغ واحد ← المبلغ يتكتب قدام الصنف كمان
+  if (v.items.length == 1 && v.items.first.amount == null && spans.length == 1) {
+    v.items[0] = VoiceItem(v.items.first.name, (spans.first.$1.value * 100).round());
   }
 
   // ٩) المبلغ الإجمالي
@@ -5985,7 +6011,17 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
   }
 
   Future<void> save() async {
-    final amt = parseMoney(amountCtl.text);
+    FocusScope.of(context).unfocus();
+    var amt = parseMoney(amountCtl.text);
+    // v16: المبلغ فاضي والأصناف مكتوبة ← المبلغ = مجموع الأصناف
+    if ((amt == null || amt <= 0) && itemsAllowed) {
+      final its = readItems();
+      final sum = its == null ? 0 : its.fold<int>(0, (a, x) => a + (x.amount ?? 0));
+      if (sum > 0) {
+        amt = sum;
+        amountCtl.text = money(sum).replaceAll(',', '');
+      }
+    }
     // v9: الفاتورة من فلوسي ولا من أمانة حد
     if (isBillType && canBeMine) type = trustPid.isEmpty ? tBill : tTrustPay;
     if (type == tTrustIn || type == tTrustBack) personId = trustPid;
@@ -6002,8 +6038,8 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               ? 'اختار المكان اللي الفلوس رايحة له'
               : (toPlaceId == placeId ? 'لازم مكانين مختلفين' : null))
           : null;
-      groupErr = type == tExpense && group.isEmpty ? 'اختار النوع' : null;
-      catErr = (type == tExpense && category.isEmpty) || (type == tWithdraw && withdrawOnItem && category.isEmpty)
+      groupErr = null; // v16: النوع والبند مش إجباري في المصروف
+      catErr = (type == tWithdraw && withdrawOnItem && category.isEmpty)
           ? (typingCat ? 'اكتب اسم البند الجديد أو اختار من اللي فوق' : 'اختار البند')
           : null;
       personErr = (type == tAdvance || type == tRepay || isTrustType) && personId.isEmpty ? 'اختار الشخص' : null;
@@ -6062,7 +6098,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
     }
     if (!mounted) return;
     // اللي اتكتب بإيد بيتحفظ لوحده ويبقى اختيار المرة الجاية (من غير تكرار)
-    if (t.category.isNotEmpty && (t.type == tExpense || t.type == tWithdraw)) {
+    if (t.category.isNotEmpty && t.group.isNotEmpty && (t.type == tExpense || t.type == tWithdraw)) {
       t.category = d.addCategory(t.group, t.category);
     }
     if (t.note.isNotEmpty && t.type == tAdd) d.addSource(t.note);
@@ -6093,9 +6129,12 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       itemNames: d.itemNames,
     );
     final filled = <String>[], missing = <String>[];
+    // v17: «قول تاني» بيزوّد على اللي اتقال قبل كده (مش بيمسحه)
+    final adding = voiceText != null;
+    final oldAmt = adding ? (parseMoney(amountCtl.text) ?? 0) : 0;
     setState(() {
       if (v.amount != null) {
-        amountCtl.text = money(v.amount!).replaceAll(',', '');
+        amountCtl.text = money(oldAmt + v.amount!).replaceAll(',', '');
         amountErr = null;
         filled.add('المبلغ');
       } else {
@@ -6132,24 +6171,22 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
         date = DateTime(now.year, now.month, now.day).add(Duration(days: v.dayOffset!));
         if (v.dayOffset != 0) filled.add('اليوم');
       }
-      // لو قلت تاني: الأصناف اللي جت من الصوت قبل كده والصفوف الفاضية بتتشال
+      // الصفوف الفاضية بس بتتشال — الأصناف اللي اتقالت قبل كده بتفضل
       itemRows.removeWhere((r) {
-        final rm = voiceRowCtls.contains(r.name) || (r.name.text.trim().isEmpty && r.amount.text.trim().isEmpty);
+        final rm = r.name.text.trim().isEmpty && r.amount.text.trim().isEmpty;
         if (rm) {
           r.name.dispose();
           r.amount.dispose();
         }
         return rm;
       });
-      voiceRowCtls.clear();
       for (final it in v.items) {
         addItemRow(it.name, it.amount == null ? '' : money(it.amount!).replaceAll(',', ''));
         voiceRowCtls.add(itemRows.last.name);
       }
       if (v.items.isNotEmpty) filled.add('الأصناف');
       itemsErr = null;
-      noteCtl.text = v.text;
-      voiceText = v.text;
+      voiceText = adding ? '$voiceText • ${v.text}' : v.text;
       voiceFilled = filled;
       voiceMissing = missing;
     });
@@ -6165,7 +6202,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
             ),
             onPressed: openVoice,
             icon: const Icon(Icons.mic_rounded, color: C.gold),
-            label: Text(voiceText == null ? 'قول المصروف بصوتك' : 'قول تاني بصوتك',
+            label: Text(voiceText == null ? 'قول المصروف بصوتك' : 'زوّد حاجة تانية بصوتك',
                 style: const TextStyle(color: C.gold, fontWeight: FontWeight.w800)),
           ),
           if (voiceText != null)
@@ -6361,6 +6398,55 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
         const Text('مش بتتحسب من صرفك ولا في الميزانية والرسوم — بتتخصم من فلوسه هو.', style: TextStyle(color: C.muted, fontSize: 11.5)),
       if (personErr != null && trustPid.isEmpty) Text(personErr!, style: const TextStyle(color: C.red, fontSize: 12)),
     ]);
+  }
+
+  // ---------- v18: مجموع الملاحظات («٢٠ جبنه» / «٣٠ برتقال») ----------
+  int? noteAuto; // آخر مبلغ اتحط في المبلغ من الملاحظات
+  int noteSum() => noteLines(noteCtl.text).fold<int>(0, (a, x) => a + x.$2);
+  void noteChanged() {
+    if (!outgoing) return;
+    final sum = noteSum();
+    final cur = parseMoney(amountCtl.text);
+    setState(() {
+      // بيملا المبلغ لوحده لو فاضي أو لو هو اللي ملاه قبل كده (مش بيلمس مبلغ انت كاتبه)
+      if (cur == null || cur == 0 || cur == noteAuto) {
+        if (sum > 0) {
+          amountCtl.text = money(sum).replaceAll(',', '');
+          amountErr = null;
+          noteAuto = sum;
+        } else if (noteAuto != null) {
+          amountCtl.text = '';
+          noteAuto = null;
+        }
+      }
+    });
+  }
+
+  Widget noteSumLine() {
+    final ls = noteLines(noteCtl.text);
+    final sum = ls.fold<int>(0, (a, x) => a + x.$2);
+    final amt = parseMoney(amountCtl.text) ?? 0;
+    final same = amt == sum;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(children: [
+        Expanded(
+          child: Text(
+            'مجموع الملاحظات (${ls.length}): ${egp(sum)}${same ? ' • اتحط في المبلغ ✓' : ''}',
+            style: TextStyle(fontWeight: FontWeight.w800, color: same ? C.emerald : C.gold, fontSize: 13),
+          ),
+        ),
+        if (!same)
+          TextButton(
+            onPressed: () => setState(() {
+              amountCtl.text = money(sum).replaceAll(',', '');
+              amountErr = null;
+              noteAuto = sum;
+            }),
+            child: const Text('حطه في المبلغ'),
+          ),
+      ]),
+    );
   }
 
   // ---------- v14: فلوس المشتريات للمرة دي بس (تحت خانة المبلغ) ----------
@@ -6637,6 +6723,12 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       appBar: AppBar(
         title: Text(title),
         actions: [
+          // v16: زرار حفظ فوق على طول — بيبان والكيبورد مفتوح
+          TextButton.icon(
+            onPressed: save,
+            icon: const Icon(Icons.check_rounded),
+            label: Text(editing ? 'حفظ' : 'سجّل', style: const TextStyle(fontWeight: FontWeight.w800)),
+          ),
           if (editing)
             IconButton(
               tooltip: 'مسح',
@@ -6666,6 +6758,8 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9٠-٩۰-۹.,٫،]'))],
               style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900),
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => save(),
               onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
                 hintText: '0',
@@ -6724,9 +6818,9 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
           ),
         ],
         if (type == tExpense) ...[
-          const SectionTitle('النوع'),
+          const SectionTitle('النوع (اختياري)'),
           chips(kGroups, group, (g) => setState(() {
-                group = g;
+                group = group == g ? '' : g; // دوسة تانية تشيل الاختيار
                 category = '';
                 groupErr = null;
               })),
@@ -6751,7 +6845,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               })),
         ],
         if (type == tExpense || (type == tWithdraw && withdrawOnItem)) ...[
-          const SectionTitle('البند'),
+          SectionTitle(type == tExpense ? 'البند (اختياري)' : 'البند'),
           categoryPicker(cats),
           if (catErr != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(catErr!, style: const TextStyle(color: C.red, fontSize: 12))),
         ],
@@ -6818,7 +6912,10 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
         photoSection(),
         TextField(
           controller: noteCtl,
-          maxLines: 2,
+          minLines: 2,
+          maxLines: 8,
+          keyboardType: TextInputType.multiline,
+          onChanged: (_) => noteChanged(),
           decoration: InputDecoration(
             labelText: type == tAdd
                 ? 'جاية منين؟ (اختياري)'
@@ -6827,6 +6924,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
                     : 'ملاحظة (اختياري)',
           ),
         ),
+        if (outgoing && noteLines(noteCtl.text).isNotEmpty) noteSumLine(),
         if (editing && type == tToPhone) ...[
           const SizedBox(height: 14),
           OutlinedButton.icon(
