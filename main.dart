@@ -1097,7 +1097,7 @@ MonthSummary summarize(
           ? t.group
           : t.type == tWithdraw
               ? 'سحب بدون بند'
-              : 'من غير نوع';
+              : kGroupHome;
       s.byGroup[g] = (s.byGroup[g] ?? 0) + t.amount;
       final cat = t.type == tBill
           ? 'فواتير • ${t.category.isEmpty ? 'فاتورة' : t.category}'
@@ -4738,9 +4738,7 @@ class TxnTile extends StatelessWidget {
   String title() {
     switch (t.type) {
       case tExpense:
-        if (t.category.isNotEmpty) return t.category;
-        if (t.items.isNotEmpty) return t.items.take(3).map((x) => x.name).join(' • ');
-        return 'مصروف ${t.group}'.trim();
+        return t.category.isEmpty ? 'مصروف ${t.group}' : t.category;
       case tBill:
         return 'فاتورة ${t.category}';
       case tWithdraw:
@@ -5307,9 +5305,7 @@ VoiceExpense parseVoiceExpense(
     final cur = _vCurrency.contains(next);
     final tot = _vTotalWords.contains(prev) || (i > 1 && _vTotalWords.contains(n[i - 2]) && prev == 'ب');
     final verb = _vPayVerbs.contains(prev);
-    // v15: «عيش عشرين» — رقم بالكلام في آخر الجملة بعد صنف = المبلغ
-    final lastWord = end >= n.length && i > 0 && num.value >= 5 && !_vSkip.contains(n[i - 1]);
-    if (num.words && !hasB && !cur && !tot && !verb && !lastWord) {
+    if (num.words && !hasB && !cur && !tot && !verb) {
       i = end; // رقم بالكلام من غير «بـ» ولا «جنيه» — غالبًا عدد مش فلوس
       continue;
     }
@@ -5459,10 +5455,6 @@ VoiceExpense parseVoiceExpense(
     }
     v.items.add(VoiceItem(name, a));
     if (v.items.length >= 12) break;
-  }
-  // v15: صنف واحد ومبلغ واحد ← المبلغ يتكتب قدام الصنف كمان
-  if (v.items.length == 1 && v.items.first.amount == null && spans.length == 1) {
-    v.items[0] = VoiceItem(v.items.first.name, (spans.first.$1.value * 100).round());
   }
 
   // ٩) المبلغ الإجمالي
@@ -5993,17 +5985,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
   }
 
   Future<void> save() async {
-    FocusScope.of(context).unfocus();
-    var amt = parseMoney(amountCtl.text);
-    // v16: المبلغ فاضي والأصناف مكتوبة ← المبلغ = مجموع الأصناف
-    if ((amt == null || amt <= 0) && itemsAllowed) {
-      final its = readItems();
-      final sum = its == null ? 0 : its.fold<int>(0, (a, x) => a + (x.amount ?? 0));
-      if (sum > 0) {
-        amt = sum;
-        amountCtl.text = money(sum).replaceAll(',', '');
-      }
-    }
+    final amt = parseMoney(amountCtl.text);
     // v9: الفاتورة من فلوسي ولا من أمانة حد
     if (isBillType && canBeMine) type = trustPid.isEmpty ? tBill : tTrustPay;
     if (type == tTrustIn || type == tTrustBack) personId = trustPid;
@@ -6020,8 +6002,8 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               ? 'اختار المكان اللي الفلوس رايحة له'
               : (toPlaceId == placeId ? 'لازم مكانين مختلفين' : null))
           : null;
-      groupErr = null; // v16: النوع والبند مش إجباري في المصروف
-      catErr = (type == tWithdraw && withdrawOnItem && category.isEmpty)
+      groupErr = type == tExpense && group.isEmpty ? 'اختار النوع' : null;
+      catErr = (type == tExpense && category.isEmpty) || (type == tWithdraw && withdrawOnItem && category.isEmpty)
           ? (typingCat ? 'اكتب اسم البند الجديد أو اختار من اللي فوق' : 'اختار البند')
           : null;
       personErr = (type == tAdvance || type == tRepay || isTrustType) && personId.isEmpty ? 'اختار الشخص' : null;
@@ -6080,7 +6062,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
     }
     if (!mounted) return;
     // اللي اتكتب بإيد بيتحفظ لوحده ويبقى اختيار المرة الجاية (من غير تكرار)
-    if (t.category.isNotEmpty && t.group.isNotEmpty && (t.type == tExpense || t.type == tWithdraw)) {
+    if (t.category.isNotEmpty && (t.type == tExpense || t.type == tWithdraw)) {
       t.category = d.addCategory(t.group, t.category);
     }
     if (t.note.isNotEmpty && t.type == tAdd) d.addSource(t.note);
@@ -6166,6 +6148,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       }
       if (v.items.isNotEmpty) filled.add('الأصناف');
       itemsErr = null;
+      noteCtl.text = v.text;
       voiceText = v.text;
       voiceFilled = filled;
       voiceMissing = missing;
@@ -6654,12 +6637,6 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
       appBar: AppBar(
         title: Text(title),
         actions: [
-          // v16: زرار حفظ فوق على طول — بيبان والكيبورد مفتوح
-          TextButton.icon(
-            onPressed: save,
-            icon: const Icon(Icons.check_rounded),
-            label: Text(editing ? 'حفظ' : 'سجّل', style: const TextStyle(fontWeight: FontWeight.w800)),
-          ),
           if (editing)
             IconButton(
               tooltip: 'مسح',
@@ -6689,8 +6666,6 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9٠-٩۰-۹.,٫،]'))],
               style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w900),
-              textInputAction: TextInputAction.done,
-              onSubmitted: (_) => save(),
               onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
                 hintText: '0',
@@ -6749,9 +6724,9 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
           ),
         ],
         if (type == tExpense) ...[
-          const SectionTitle('النوع (اختياري)'),
+          const SectionTitle('النوع'),
           chips(kGroups, group, (g) => setState(() {
-                group = group == g ? '' : g; // دوسة تانية تشيل الاختيار
+                group = g;
                 category = '';
                 groupErr = null;
               })),
@@ -6776,7 +6751,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
               })),
         ],
         if (type == tExpense || (type == tWithdraw && withdrawOnItem)) ...[
-          SectionTitle(type == tExpense ? 'البند (اختياري)' : 'البند'),
+          const SectionTitle('البند'),
           categoryPicker(cats),
           if (catErr != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(catErr!, style: const TextStyle(color: C.red, fontSize: 12))),
         ],
