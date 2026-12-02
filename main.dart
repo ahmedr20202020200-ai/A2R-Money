@@ -5861,6 +5861,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
 
   @override
   void dispose() {
+    shopCtl.dispose();
     for (final r in itemRows) {
       r.name.dispose();
       r.amount.dispose();
@@ -6362,89 +6363,63 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
     ]);
   }
 
-  // ---------- v12: فلوس المشتريات النهارده (فوق «سجّل» على طول) ----------
-  Future<void> editShop() async {
-    final cur = d.shopToday;
-    final ctl = TextEditingController(text: cur > 0 ? money(cur).replaceAll(',', '') : '');
-    final r = await showDialog<String>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('فلوس المشتريات النهارده', style: TextStyle(fontWeight: FontWeight.w800)),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          TextField(
-            controller: ctl,
-            autofocus: true,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(labelText: 'واخد كام تشتري بيهم؟', suffixText: 'جنيه'),
-            onSubmitted: (_) => Navigator.pop(c, ctl.text),
-          ),
-          const SizedBox(height: 6),
-          const Text('بيتحسب عليه مصروفات النهارده بس، وبيتصفّر لوحده بكرة. مش بيغيّر أي رصيد.',
-              style: TextStyle(color: C.muted, fontSize: 12)),
-        ]),
-        actions: [
-          if (cur > 0) TextButton(onPressed: () => Navigator.pop(c, '0'), child: const Text('شيله', style: TextStyle(color: C.red))),
-          TextButton(onPressed: () => Navigator.pop(c), child: const Text('إلغاء')),
-          FilledButton(onPressed: () => Navigator.pop(c, ctl.text), child: const Text('حفظ')),
-        ],
-      ),
-    );
-    if (r == null || !mounted) return;
-    final v = r.trim() == '0' ? 0 : parseMoney(r);
-    if (v == null) {
-      toast(context, 'الرقم مش مفهوم', bad: true);
-      return;
-    }
-    setState(() => d.setShopToday(v));
-    await Store.save(d);
-  }
+  // ---------- v14: فلوس المشتريات للمرة دي بس (تحت خانة المبلغ) ----------
+  final shopCtl = TextEditingController();
+  bool shopOpen = false;
 
   Widget shopBox() {
-    if (isoDate(date) != isoDate(DateTime.now())) return const SizedBox.shrink();
-    final have = d.shopToday;
-    if (have <= 0) {
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 8),
+    if (!shopOpen) {
+      return Align(
+        alignment: AlignmentDirectional.centerStart,
         child: TextButton.icon(
-          onPressed: editShop,
+          onPressed: () => setState(() => shopOpen = true),
           icon: const Icon(Icons.shopping_bag_outlined, size: 18),
-          label: const Text('واخد فلوس للمشتريات النهارده؟ اكتب المبلغ'),
+          label: const Text('واخد فلوس تشتري بيها؟ اكتبها وأقولك فاضل كام'),
         ),
       );
     }
-    final before = d.spentToday(excludeTxnId: widget.existing?.id);
+    final have = parseMoney(shopCtl.text) ?? 0;
     final now = parseMoney(amountCtl.text) ?? 0;
-    final spent = before + (now > 0 ? now : 0);
-    final left = have - spent;
-    final c = left < 0 ? C.red : (left == 0 ? C.emerald : C.gold);
-    final status = left > 0
-        ? 'فاضل معاك ${egp(left)}'
-        : left == 0
-            ? 'مظبوط بالظبط'
-            : 'صرفت زيادة ${egp(-left)}';
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: editShop,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-              color: c.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(14), border: Border.all(color: c.withValues(alpha: 0.5))),
-          child: Row(children: [
-            Icon(Icons.shopping_bag_rounded, color: c, size: 22),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(status, style: TextStyle(fontWeight: FontWeight.w900, color: c, fontSize: 15)),
-                Text('واخد ${egp(have)} • مصروفات النهارده ${egp(before)}${now > 0 ? ' + ده ${egp(now)}' : ''} = ${egp(spent)}',
-                    style: const TextStyle(color: C.muted, fontSize: 11.5)),
-              ]),
-            ),
-            const Icon(Icons.edit_rounded, size: 16, color: C.muted),
-          ]),
+    final left = have - (now > 0 ? now : 0);
+    final c = have <= 0 ? C.muted : (left < 0 ? C.red : (left == 0 ? C.emerald : C.gold));
+    final status = have <= 0
+        ? 'اكتب المبلغ اللي معاك'
+        : left > 0
+            ? 'فاضل معاك ${egp(left)}'
+            : left == 0
+                ? 'مظبوط بالظبط'
+                : 'صرفت زيادة ${egp(-left)}';
+    return Container(
+      margin: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+      decoration: BoxDecoration(
+          color: c.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(14), border: Border.all(color: c.withValues(alpha: 0.5))),
+      child: Row(children: [
+        Icon(Icons.shopping_bag_rounded, color: c, size: 20),
+        const SizedBox(width: 8),
+        SizedBox(
+          width: 110,
+          child: TextField(
+            controller: shopCtl,
+            autofocus: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9٠-٩۰-۹.,٫،]'))],
+            onChanged: (_) => setState(() {}),
+            style: const TextStyle(fontWeight: FontWeight.w800),
+            decoration: const InputDecoration(labelText: 'واخد معاك', suffixText: 'ج', isDense: true),
+          ),
         ),
-      ),
+        const SizedBox(width: 10),
+        Expanded(child: Text(status, style: TextStyle(fontWeight: FontWeight.w900, color: c, fontSize: 15))),
+        IconButton(
+          tooltip: 'شيله',
+          icon: const Icon(Icons.close_rounded, size: 18, color: C.muted),
+          onPressed: () => setState(() {
+            shopCtl.clear();
+            shopOpen = false;
+          }),
+        ),
+      ]),
     );
   }
 
@@ -6702,6 +6677,7 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
                 focusedBorder: InputBorder.none,
               ),
             ),
+            if (type == tExpense && widget.forName == null) shopBox(),
           ]),
         ),
         if (type == tExpense) voiceBar(),
@@ -6864,7 +6840,6 @@ class _TxnFormScreenState extends State<TxnFormScreen> {
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          if (type == tExpense && widget.forName == null) shopBox(),
           FilledButton.icon(
             style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 16)),
             onPressed: save,
